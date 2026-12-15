@@ -19,6 +19,10 @@ moli-announce = { path = "crates/moli-announce" }
 moli-airplay = { path = "crates/moli-airplay" }
 moli-airzone = { path = "crates/moli-airzone" }
 moli-voltalis = { path = "crates/moli-voltalis" }
+moli-ecojoko = { path = "crates/moli-ecojoko" }
+moli-zendure = { path = "crates/moli-zendure" }
+moli-samsung = { path = "crates/moli-samsung" }
+moli-homekit = { path = "crates/moli-homekit" }
 moli-z2m = { path = "crates/moli-z2m" }
 moli-zigbee = { path = "crates/moli-zigbee" }
 moli-zwave = { path = "crates/moli-zwave" }
@@ -126,7 +130,7 @@ toml = "1"
 tower-http = { version = "0.7", features = ["compression-gzip", "compression-br", "trace"] }
 tracing = "0.1"
 webpki-roots = "1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "tracing-log"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,24 @@
+[integration]
+id = "samsung"
+name = "Samsung (électroménager local)"
+brands = ["Samsung"]
+models = ["Réfrigérateur TP1X_REF_21K", "Lave-linge DA_WM_TP1_21"]
+transport = "native"
+driver = "samsung"
+crate = "moli-samsung"
+
+[discovery]
+# Découverte OCF en clair (CoAP GET /oic/res, UDP 5683), puis DTLS sur le port annoncé.
+mdns = []
+ssdp = []
+ports = [5683]
+
+[needs]
+# Aucun secret : certificat client auto-signé lié à l'UUID OCF public.
+secrets = []
+vars = []
+options = ["appliances", "poll_seconds"]
+
+[origin]
+reused = "aucun code repris : OCF/CoAP/DTLS local observé sur un vrai frigo TP1X_REF_21K et lave-linge DA_WM_TP1_21 (coap-lite, webrtc-dtls, ciborium)"
+author = "agent"

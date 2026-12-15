@@ -723,6 +723,7 @@
   "pilotes.zigbee.point.pressure": "Pressure",
   "pilotes.zigbee.point.illuminance": "Illuminance",
   "pilotes.zigbee.point.occupancy": "Occupancy",
+  "pilotes.zigbee.point.action": "Action",
   "pilotes.zigbee.point.contact": "Closed",
   "pilotes.zigbee.point.water_leak": "Water leak",
   "pilotes.zigbee.point.smoke": "Smoke",

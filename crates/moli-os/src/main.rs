@@ -479,6 +479,20 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
     let (household, whereabouts) = spawn_household(&config, &hub, gates.phones.clone(), &cancel);
     tasks.push(whereabouts);
 
+    // Pont HomeKit (HAP) : expose le hub a Apple Home (M1 squelette).
+    tasks.push(tokio::spawn({
+        let hub = hub.clone();
+        let data_dir = config.server.data_dir.clone();
+        let cancel = cancel.clone();
+        async move {
+            if let Err(e) =
+                moli_homekit::run(moli_homekit::Config::default(), hub, &data_dir, cancel).await
+            {
+                tracing::error!(error = %e, "pont HomeKit arrete");
+            }
+        }
+    }));
+
     let listener = tokio::net::TcpListener::bind(config.server.listen)
         .await
         .with_context(|| format!("cannot listen on {}", config.server.listen))?;
@@ -1432,6 +1446,9 @@ const KINDS: &[&str] = &[
     "govee",
     "matter",
     "voltalis",
+    "ecojoko",
+    "zendure",
+    "samsung",
     "shelly",
     "airzone",
     "izypower",
@@ -1711,6 +1728,15 @@ fn build_driver(
         )?),
         "govee" => configured_driver(config, moli_govee::Govee::new)?,
         "voltalis" => Arc::new(moli_voltalis::Voltalis::new(
+            config.options.clone().try_into().with_context(context)?,
+        )),
+        "ecojoko" => Arc::new(moli_ecojoko::Ecojoko::new(
+            config.options.clone().try_into().with_context(context)?,
+        )),
+        "zendure" => Arc::new(moli_zendure::Zendure::new(
+            config.options.clone().try_into().with_context(context)?,
+        )),
+        "samsung" => Arc::new(moli_samsung::Samsung::new(
             config.options.clone().try_into().with_context(context)?,
         )),
         "shelly" => Arc::new(moli_shelly::Shelly::new(

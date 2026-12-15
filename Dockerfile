@@ -19,7 +19,7 @@ COPY --from=web /web/dist web/dist
 ARG MOLI_STRIP_SYMBOLS=false
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p moli-os && \
+    cargo build --release -p moli-os && \
     cp target/release/moli-os /moli-os.unstripped && \
     cp /moli-os.unstripped /moli-os && \
     case "$MOLI_STRIP_SYMBOLS" in \

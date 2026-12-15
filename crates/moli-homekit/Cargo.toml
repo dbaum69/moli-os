@@ -1,0 +1,22 @@
+[package]
+name = "moli-homekit"
+description = "Moli OS HomeKit (HAP) bridge: exposes hub devices to Apple Home."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+hap = { path = "../hap" }
+moli-core.workspace = true
+moli-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

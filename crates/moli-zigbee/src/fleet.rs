@@ -486,7 +486,13 @@ impl Fleet {
                 for attribute in &attributes {
                     for (key, value) in devices::decode(record, color, endpoint, cluster, attribute)
                     {
-                        ctx.set_state(&id, &key, value);
+                        // A press is an occurrence: told every time, even the
+                        // same value twice, so an automation fires on each.
+                        if devices::is_press(&key) {
+                            ctx.pulse_state(&id, &key, value);
+                        } else {
+                            ctx.set_state(&id, &key, value);
+                        }
                     }
                 }
             }

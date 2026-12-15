@@ -50,6 +50,20 @@ const BATTERY_PERCENTAGE: u16 = 0x0021;
 const LOCAL_TEMPERATURE: u16 = 0x0000;
 const HEATING_SETPOINT: u16 = 0x0012;
 const SYSTEM_MODE: u16 = 0x001C;
+const PRESENT_VALUE: u16 = 0x0055;
+
+/// A Multistate Input `presentValue` → action name, as Zigbee2MQTT reads an
+/// Aqara button (lumi.remote.b1acn01 and kin): 1 single … 4 quadruple, 0 a
+/// long press (hold), 255 its release. Same names as `moli-z2m`, so a house
+/// moving over keeps its automations.
+const ACTIONS: [(&str, u64); 6] = [
+    ("hold", 0),
+    ("single", 1),
+    ("double", 2),
+    ("triple", 3),
+    ("quadruple", 4),
+    ("release", 255),
+];
 
 /// `colorCapabilities` bits.
 const CAPABILITY_XY: u64 = 0x08;
@@ -74,7 +88,7 @@ const HOUR: u16 = 3600;
 const REPORT_MAX: u16 = 62000;
 
 /// The clusters the generic devices read, in the order their points show.
-const CLUSTERS: [u16; 13] = [
+const CLUSTERS: [u16; 14] = [
     zcl::ON_OFF,
     zcl::LEVEL,
     zcl::COLOR,
@@ -84,6 +98,7 @@ const CLUSTERS: [u16; 13] = [
     zcl::PRESSURE,
     zcl::ILLUMINANCE,
     zcl::OCCUPANCY,
+    zcl::MULTISTATE_INPUT,
     zcl::IAS_ZONE,
     zcl::METERING,
     zcl::ELECTRICAL,
@@ -207,6 +222,7 @@ fn label(base: &str) -> String {
         "pressure" => tr!("pilotes.zigbee.point.pressure"),
         "illuminance" => tr!("pilotes.zigbee.point.illuminance"),
         "occupancy" => tr!("pilotes.zigbee.point.occupancy"),
+        "action" => tr!("pilotes.zigbee.point.action"),
         "contact" => tr!("pilotes.zigbee.point.contact"),
         "water_leak" => tr!("pilotes.zigbee.point.water_leak"),
         "smoke" => tr!("pilotes.zigbee.point.smoke"),
@@ -362,6 +378,21 @@ fn points_of(record: &DeviceRecord, channel: &Channel) -> Vec<PointSpec> {
         zcl::PRESSURE => vec![measure("pressure", Unit::HectoPascal)],
         zcl::ILLUMINANCE => vec![measure("illuminance", Unit::Lux)],
         zcl::OCCUPANCY => vec![flag("occupancy")],
+        zcl::MULTISTATE_INPUT => {
+            // A press is an occurrence, not a state: `infer` does not know
+            // `action`, so say it (as `moli-z2m` marks its presses).
+            let mut action = point(
+                "action",
+                s,
+                Kind::Enum {
+                    values: ACTIONS.iter().map(|&(name, _)| name.into()).collect(),
+                },
+                false,
+                None,
+            );
+            action.semantic = Semantic::Press;
+            vec![action]
+        }
         zcl::IAS_ZONE => vec![
             flag(zone_key(record.zone_type)),
             flag("tamper"),
@@ -519,6 +550,11 @@ pub fn decode(
             one("illuminance", Value::Int(whole(lux)))
         }
         (zcl::OCCUPANCY, OCCUPANCY_STATE) => flag("occupancy", whole(value) & 1 != 0),
+        (zcl::MULTISTATE_INPUT, PRESENT_VALUE) => ACTIONS
+            .iter()
+            .find(|&&(_, v)| (to_f64(v) - value).abs() < 0.5)
+            .map(|&(name, _)| one("action", Value::Text(name.into())))
+            .unwrap_or_default(),
         (zcl::IAS_ZONE, ZONE_STATUS) => u16::try_from(whole(value))
             .map(|status| zone_values(record.zone_type, s, status))
             .unwrap_or_default(),
@@ -555,6 +591,13 @@ pub fn decode(
 #[allow(clippy::cast_precision_loss)] // ZCL readings stay far below 2^52.
 fn to_f64(value: u64) -> f64 {
     value as f64
+}
+
+/// A decoded point whose value is an occurrence — a button press, told every
+/// time (even the same value twice) with `pulse_state`, never kept as a state.
+#[must_use]
+pub fn is_press(key: &str) -> bool {
+    key == "action" || key.starts_with("action_")
 }
 
 /// Colour attributes: `color.x`, `color.y`, and `color` once both are known;
@@ -768,6 +811,7 @@ fn reports_of(record: &DeviceRecord, cluster: u16) -> Option<Vec<Report>> {
         zcl::PRESSURE => measured(zcl::INT16, 5),
         zcl::ILLUMINANCE => measured(zcl::UINT16, 5),
         zcl::OCCUPANCY => vec![report(OCCUPANCY_STATE, zcl::BITMAP8, 0, HOUR, None)],
+        zcl::MULTISTATE_INPUT => vec![report(PRESENT_VALUE, zcl::UINT16, 0, HOUR, Some(0))],
         zcl::METERING => {
             let scale = record.scale.metering;
             let energy = Some(change_of(0.1, scale, 257, 0xFFFF_FFFF));
@@ -1171,6 +1215,27 @@ pub(crate) mod tests {
         assert_eq!(values["occupancy"], Value::Bool(true), "either alarm");
         let unknown = sensor(&[zcl::IAS_ZONE], Some(0x7777));
         assert!(published(&unknown).point("alarm").is_some());
+    }
+
+    #[test]
+    fn a_button_reports_presses_as_actions() {
+        let button = sensor(&[zcl::MULTISTATE_INPUT, zcl::POWER_CONFIG], None);
+        let device = published(&button);
+        let action = device.point("action").unwrap();
+        assert_eq!(action.semantic, Semantic::Press);
+        assert!(!action.access.write);
+        assert!(matches!(action.kind, Kind::Enum { .. }));
+        assert!(is_press("action"));
+        assert!(is_press("action_2"));
+        assert!(!is_press("state"));
+        let at =
+            |v| read(&button, zcl::MULTISTATE_INPUT, PRESENT_VALUE, Data::Uint(v))["action"].clone();
+        assert_eq!(at(1), Value::Text("single".into()));
+        assert_eq!(at(2), Value::Text("double".into()));
+        assert_eq!(at(0), Value::Text("hold".into()));
+        assert_eq!(at(255), Value::Text("release".into()));
+        // A count with no name publishes nothing (not a made-up action).
+        assert!(read(&button, zcl::MULTISTATE_INPUT, PRESENT_VALUE, Data::Uint(9)).is_empty());
     }
 
     #[test]

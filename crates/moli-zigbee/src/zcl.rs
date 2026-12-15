@@ -17,6 +17,9 @@ pub const BASIC: u16 = 0x0000;
 pub const POWER_CONFIG: u16 = 0x0001;
 pub const ON_OFF: u16 = 0x0006;
 pub const LEVEL: u16 = 0x0008;
+/// Multistate Input (basic): a button's/remote's press count, as Aqara and
+/// others report it in `presentValue`.
+pub const MULTISTATE_INPUT: u16 = 0x0012;
 pub const THERMOSTAT: u16 = 0x0201;
 pub const COLOR: u16 = 0x0300;
 pub const ILLUMINANCE: u16 = 0x0400;

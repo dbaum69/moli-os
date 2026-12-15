@@ -723,6 +723,7 @@
   "pilotes.zigbee.point.pressure": "Pression",
   "pilotes.zigbee.point.illuminance": "Luminosité ambiante",
   "pilotes.zigbee.point.occupancy": "Présence",
+  "pilotes.zigbee.point.action": "Action",
   "pilotes.zigbee.point.contact": "Fermé",
   "pilotes.zigbee.point.water_leak": "Fuite d'eau",
   "pilotes.zigbee.point.smoke": "Fumée",

@@ -44,6 +44,25 @@ pub struct Config {
     /// order instead of an on/off state that falls back to off.
     #[serde(default)]
     pub impulse_points: Vec<String>,
+    /// Zigbee remotes bound to lamps: each remote's buttons drive its targets
+    /// (power = toggle, dim buttons = brightness up/down, colour button cycles
+    /// a palette — same colour on every target). Handled in the driver with
+    /// native z2m commands, not through the hub.
+    #[serde(default)]
+    pub remotes: Vec<RemoteBinding>,
+}
+
+/// A remote control bound to one or more target lamps.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBinding {
+    /// The remote's device id, e.g. `z2m:0x001788010d88f86b`.
+    pub remote: String,
+    /// Target lamp device ids.
+    pub targets: Vec<String>,
+    /// Optional colour cycle (hex `#rrggbb`); a default palette is used if empty.
+    #[serde(default)]
+    pub colors: Vec<String>,
 }
 
 fn default_host() -> String {
@@ -111,6 +130,8 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
     let mut connected = false;
     // The lamps playing the flame, and when each takes its next fade.
     let mut flames: Flames = HashMap::new();
+    // Per-remote colour-cycle position (`remote id` → next palette slot).
+    let mut cycle: HashMap<String, usize> = HashMap::new();
     let mut flicker = tokio::time::interval(FLAME_TICK);
     flicker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -124,7 +145,9 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
                     ctx.ready();
                 }
                 Event::Incoming(Packet::Publish(publish)) => {
-                    let reloaded = on_publish(ctx, config, base, &mut catalog, &mut flames, &publish);
+                    let reloaded = on_publish(
+                        ctx, config, base, &client, &mut catalog, &mut flames, &mut cycle, &publish,
+                    );
                     if reloaded {
                         queue_reads(base, &catalog, &mut read_done, &mut reads);
                         resume_flames(ctx, &catalog, &mut flames);
@@ -152,12 +175,15 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
 }
 
 /// Handles one message. Returns `true` when the catalog was reloaded.
+#[allow(clippy::too_many_arguments)]
 fn on_publish(
     ctx: &DriverCtx,
     config: &Config,
     base: &str,
+    client: &AsyncClient,
     catalog: &mut Catalog,
     flames: &mut Flames,
+    cycle: &mut HashMap<String, usize>,
     publish: &Publish,
 ) -> bool {
     let Some(rest) = publish
@@ -239,6 +265,10 @@ fn on_publish(
                     continue;
                 }
                 if !publish.retain {
+                    // A remote bound to lamps drives them straight here.
+                    if let Value::Text(action) = &value {
+                        remote_dispatch(client, base, config, catalog, id, action, cycle);
+                    }
                     ctx.pulse_state(id, &key, value);
                 }
                 continue;
@@ -249,6 +279,61 @@ fn on_publish(
         tracing::debug!(topic = %publish.topic, "non-object state payload ignored");
     }
     false
+}
+
+/// Default colour cycle for a remote's colour button.
+const PALETTE: &[&str] = &[
+    "#ff0000", "#ff8800", "#ffdd00", "#00ff00", "#00ffff", "#0066ff", "#8800ff", "#ff00ff",
+    "#ffffff",
+];
+
+/// A remote bound to lamps: maps one button action to a Zigbee command sent to
+/// every target. Power toggles, the dim buttons step (press) or move (hold) the
+/// brightness, and the colour button cycles a palette (same colour on each).
+/// Published straight to z2m with native commands, not routed through the hub.
+fn remote_dispatch(
+    client: &AsyncClient,
+    base: &str,
+    config: &Config,
+    catalog: &Catalog,
+    remote: &DeviceId,
+    action: &str,
+    cycle: &mut HashMap<String, usize>,
+) {
+    let Some(binding) = config.remotes.iter().find(|b| b.remote == remote.as_str()) else {
+        return;
+    };
+    let payload = match action {
+        "on_press" => serde_json::json!({ "state": "TOGGLE" }),
+        "up_press" => serde_json::json!({ "brightness_step": 43 }),
+        "down_press" => serde_json::json!({ "brightness_step": -43 }),
+        "up_hold" => serde_json::json!({ "brightness_move": 70 }),
+        "down_hold" => serde_json::json!({ "brightness_move": -70 }),
+        "up_hold_release" | "down_hold_release" => serde_json::json!({ "brightness_move": 0 }),
+        "off_press" => {
+            let palette: Vec<&str> = if binding.colors.is_empty() {
+                PALETTE.to_vec()
+            } else {
+                binding.colors.iter().map(String::as_str).collect()
+            };
+            let slot = cycle.entry(remote.as_str().to_owned()).or_insert(0);
+            let hex = palette[*slot % palette.len()];
+            *slot = slot.wrapping_add(1);
+            serde_json::json!({ "color": { "hex": hex } })
+        }
+        _ => return,
+    };
+    let body = payload.to_string();
+    for target in &binding.targets {
+        let Some(entry) = catalog.by_id(&DeviceId::from(target.as_str())) else {
+            tracing::debug!(%target, "remote target not in zigbee catalog");
+            continue;
+        };
+        let topic = format!("{base}/{}/set", entry.friendly_name);
+        if let Err(e) = client.try_publish(&topic, QoS::AtLeastOnce, false, body.clone()) {
+            tracing::warn!(%topic, error = %e, "remote command publish failed");
+        }
+    }
 }
 
 /// Z2M does not replay known states to new subscribers. Listening
