@@ -407,7 +407,7 @@
   });
 </script>
 
-<div class="maison" data-theme={theme} data-menu={menu.position} data-shape={menu.shape} style={look.style || undefined}>
+<div class="maison" data-theme={theme} data-palette={worn.id} data-menu={menu.position} data-shape={menu.shape} style={look.style || undefined}>
   {#if look.wallpaper}<div class="wallpaper" style:background={look.wallpaper} aria-hidden="true"></div>{/if}
   <nav class="rail" aria-label={t('commun.nav.aria')}>
     <a class="brand" href="#/" aria-label={t('commun.nav.logo')}>
@@ -1227,10 +1227,15 @@
 
     .label {
       font-size: 10.5px;
-      max-width: 60px;
+      max-width: 72px;
+      line-height: 1.12;
+      text-align: center;
+      white-space: normal;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      -webkit-box-orient: vertical;
       overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
     }
 
     .rail .glyph {

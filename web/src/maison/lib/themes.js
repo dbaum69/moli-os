@@ -275,6 +275,32 @@ export const BUILTIN = [
       warm: '#f0a052', cool: '#86a6dc', good: '#6cbfa8', alert: '#f07a60',
     },
   },
+  {
+    id: 'reacteur',
+    name: { fr: 'Réacteur', en: 'Reactor' },
+    corners: 'soft',
+    day: {
+      bg: '#e7edf6', surface: '#ffffff', 'surface-2': '#eef3fb', 'surface-3': '#e0e8f4',
+      ink: '#0b1a2e', 'ink-2': '#3b526e', 'ink-3': '#5a7088',
+      line: '#cdd9ea',
+      warm: '#d98216', 'warm-ink': '#8a4b06', 'warm-soft': '#fdeccf',
+      cool: '#0b7fb8', 'cool-soft': '#dcf0fb',
+      good: '#0f9b6b', 'good-soft': '#d9f3e8', alert: '#d64535', 'alert-soft': '#fbe3df',
+      'on-warm': '#ffffff', 'on-cool': '#ffffff', 'on-good': '#ffffff', 'on-alert': '#ffffff',
+      background: { gradient: ['#eef4fb', '#dbe6f4'] },
+    },
+    night: {
+      bg: '#05080f', surface: '#101c30', 'surface-2': '#0b1526', 'surface-3': '#15273f',
+      ink: '#e8f0ff', 'ink-2': '#a8c0e0', 'ink-3': '#89a6c8',
+      line: '#294568',
+      warm: '#ffb13b', 'warm-ink': '#ffd49a', 'warm-soft': '#2a2210', 'warm-glow': 'rgb(255 177 59 / 32%)',
+      sun: '#ffe34a',
+      cool: '#4de1ff', 'cool-soft': '#0e2a3c',
+      good: '#2dff8a', 'good-soft': '#0b2a1d', alert: '#ff5a4a', 'alert-soft': '#2e120e',
+      'on-warm': '#2a1800', 'on-cool': '#042033', 'on-good': '#03210f', 'on-alert': '#2a0603',
+      background: { gradient: ['#060b16', '#0e2238'] },
+    },
+  },
 ];
 
 /** Every theme a screen may choose: Moli's, then the house's (`home.json`; same id: the house's wins). */
