@@ -127,8 +127,8 @@
   position: relative;
 }
 
-/* Réacteur: panneaux "verre" à halo cyan (nuit seulement). */
-.maison[data-palette='reacteur'][data-theme='night'] .card {
+/* Réacteur: panneaux "verre" à halo cyan (thème sombre, jour comme nuit). */
+.maison[data-palette='reacteur'] .card {
   border: 1px solid color-mix(in srgb, var(--cool) 24%, var(--line));
   background:
     linear-gradient(160deg, color-mix(in srgb, var(--surface) 90%, var(--cool) 10%), var(--surface));
@@ -138,7 +138,7 @@
     0 0 0 1px rgb(77 225 255 / 6%),
     0 0 30px -8px color-mix(in srgb, var(--cool) 55%, transparent);
 }
-.maison[data-palette='reacteur'][data-theme='night'] .card-head h2 {
+.maison[data-palette='reacteur'] .card-head h2 {
   color: var(--cool);
   text-transform: uppercase;
   letter-spacing: 0.14em;
