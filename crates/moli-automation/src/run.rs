@@ -1,16 +1,20 @@
 //! One run: from the trigger, along the edges, one step at a time.
 //! Every step is recorded and streamed (the editor lights the nodes up).
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use moli_core::{Notice, Origin, PointId, Value};
+use moli_core::{DeviceId, Notice, Origin, PointId, Value};
 use moli_i18n::tr;
-use moli_runtime::CommandError;
+use moli_runtime::media::Image;
+use moli_runtime::{CommandError, Hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use tokio_util::sync::CancellationToken;
 
-use crate::model::{Automation, Channel, DayNight, Op, Rule, Step, minutes_of};
+use crate::model::{
+    Automation, Channel, DayNight, FromPoint, Op, Rule, Step, minutes_of, templated,
+};
 use crate::{Automations, clock, decimal, fold, lock, store, yes_no};
 
 /// Steps per run: a graph is small; more means something is wrong.
@@ -182,23 +186,27 @@ pub(crate) async fn execute(
         };
     }
     run.ended = Some(moli_core::now_ms());
-    let recent: Vec<Run> = {
+    {
         let mut runs = lock(&autos.0.runs);
         runs.push_back(run.clone());
         while runs.len() > store::KEEP_RUNS {
             runs.pop_front();
         }
-        runs.iter().cloned().collect()
-    };
+    }
     {
         let _one = autos.0.runs_writing.lock().await;
-        store::append_run(autos.0.runs_path.as_deref(), &run, recent).await;
+        store::append_run(autos.0.runs_path.as_deref(), &run, || recent_runs(autos)).await;
     }
     let _ = autos
         .0
         .live
         .send(crate::Live::RunEnded { run: run.clone() });
     run
+}
+
+/// The runs kept in memory, copied (only when the file is rewritten).
+fn recent_runs(autos: &Automations) -> Vec<Run> {
+    lock(&autos.0.runs).iter().cloned().collect()
 }
 
 fn log(autos: &Automations, run: &mut Run, node: &str, status: StepStatus, detail: Option<String>) {
@@ -263,7 +271,30 @@ async fn step(
                 (StepStatus::No, None, Some("no"))
             }
         }
-        Step::Set { point, value } => act(autos, a, point, Value::from_json(value), dry).await,
+        Step::Set { point, value } => {
+            // Words a speaker says (an announcement on one speaker) take
+            // the same `{{…}}` as a message; nowhere else (model.rs).
+            let resolved = match value {
+                Json::String(s) if templated(point, value) => {
+                    Ok(Value::Text(render(autos, s, ctx).into()))
+                }
+                other => resolve(hub, other),
+            };
+            match resolved {
+                Ok(v) => {
+                    let (status, said, port) = act(autos, a, point, v, dry).await;
+                    // Say where the value came from: « → 22 (Comfort) ».
+                    let said = match (said, FromPoint::of(value)) {
+                        (Some(s), Some(from)) if port.is_some() => {
+                            Some(format!("{s} ({})", source_label(hub, from.point)))
+                        }
+                        (s, _) => s,
+                    };
+                    (status, said, port)
+                }
+                Err(why) => (StepStatus::Failed, Some(why), None),
+            }
+        }
         Step::Toggle { point } => {
             let pid = PointId::from(point.as_str());
             let next = match hub.current_state(&pid).map(|s| s.value) {
@@ -331,14 +362,33 @@ async fn step(
             title,
             message,
             channels,
+            open_app,
+            image,
         } => {
             let text = render(autos, message, ctx);
             let title = title.as_deref().map(|t| render(autos, t, ctx));
             if dry {
                 return (StepStatus::Simulated, Some(text), Some("out"));
             }
-            match notify(autos, a, title, &text, channels).await {
-                Ok(()) => (StepStatus::Done, Some(text), Some("out")),
+            match notify(
+                autos,
+                a,
+                title,
+                &text,
+                channels,
+                *open_app,
+                image.as_deref(),
+            )
+            .await
+            {
+                // A message gone without its image is still gone: the step
+                // says why the image stayed home, and the run goes on.
+                Ok(None) => (StepStatus::Done, Some(text), Some("out")),
+                Ok(Some(note)) => (
+                    StepStatus::Done,
+                    Some(format!("{text}\n({note})")),
+                    Some("out"),
+                ),
                 Err(e) => (StepStatus::Failed, Some(e.to_string()), Some("out")),
             }
         }
@@ -422,6 +472,75 @@ async fn act(
     }
 }
 
+/// The value a step means: its constant, or what the point it names holds now
+/// (plus `add`). Never a guessed value: a source without a value is an error.
+///
+/// # Errors
+///
+/// The reference is malformed, its source point unknown, empty, not read
+/// again since Moli started (a value restored from the cache) or on a device
+/// that stopped answering (its last value would be a guess), or `add` or the
+/// point added by `plus` meets something that is not a number.
+pub fn resolve(hub: &Hub, value: &Json) -> Result<Value, String> {
+    if FromPoint::malformed(value) {
+        return Err(tr!("moteur.verif.source_illisible"));
+    }
+    let Some(from) = FromPoint::of(value) else {
+        return Ok(Value::from_json(value));
+    };
+    let current = read_source(hub, from.point)?;
+    if from.add.is_none() && from.plus.is_none() {
+        return Ok(current);
+    }
+    let mut n = current
+        .as_f64()
+        .ok_or_else(|| tr!("moteur.etape.source_pas_nombre", point = from.point))?;
+    n += from.add.unwrap_or(0.0);
+    if let Some(plus) = from.plus {
+        n += read_source(hub, plus)?
+            .as_f64()
+            .ok_or_else(|| tr!("moteur.etape.source_pas_nombre", point = plus))?;
+    }
+    Ok(Value::Float(n))
+}
+
+/// What a point a step reads holds now: never a guess.
+fn read_source(hub: &Hub, point: &str) -> Result<Value, String> {
+    let pid = PointId::from(point);
+    if let Some((device, _)) = pid.split()
+        && hub.online(&device) == Some(false)
+    {
+        return Err(tr!("moteur.etape.source_hors_ligne", point = point));
+    }
+    // Only a value read since Moli started: one restored from the cache, not
+    // yet confirmed by its device, may be hours old.
+    let Some(sample) = hub.current_state(&pid) else {
+        return Err(if hub.state(&pid).is_some() {
+            tr!("moteur.etape.source_pas_relue", point = point)
+        } else {
+            tr!("moteur.etape.source_vide", point = point)
+        });
+    };
+    Some(sample.value)
+        .filter(|v| !matches!(v, Value::Null))
+        .ok_or_else(|| tr!("moteur.etape.source_vide", point = point))
+}
+
+/// The label of a point, for the run log (its key if nothing better).
+fn source_label(hub: &Hub, point: &str) -> String {
+    let pid = PointId::from(point);
+    pid.split()
+        .and_then(|(device, key)| {
+            let (found, _) = hub.describe(&device)?;
+            found
+                .points
+                .iter()
+                .find(|p| *p.key == *key)
+                .map(|p| p.label.to_string())
+        })
+        .unwrap_or_else(|| point.to_owned())
+}
+
 fn show(v: &Value) -> String {
     match v {
         Value::Bool(b) => yes_no(*b),
@@ -469,11 +588,16 @@ pub(crate) fn holds(autos: &Automations, rule: &Rule) -> bool {
             if matches!(current, Value::Null) {
                 return false;
             }
+            // A value read from another point: no value there, no answer.
+            let Ok(wanted) = resolve(&autos.0.hub, value) else {
+                return false;
+            };
+            let wanted = wanted.to_json();
             match op {
-                Op::Eq => same(&current, value),
-                Op::Ne => !same(&current, value),
+                Op::Eq => same(&current, &wanted),
+                Op::Ne => !same(&current, &wanted),
                 _ => {
-                    let (Some(c), Some(v)) = (current.as_f64(), value.as_f64()) else {
+                    let (Some(c), Some(v)) = (current.as_f64(), wanted.as_f64()) else {
                         return false;
                     };
                     match op {
@@ -673,9 +797,16 @@ async fn notify(
     title: Option<String>,
     message: &str,
     channels: &[Channel],
-) -> anyhow::Result<()> {
+    open_app: bool,
+    image: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     let messengers = autos.messengers();
-    let phones = autos.phones();
+    // The same phones; `push_alert` also opens the app on them.
+    let phones = if open_app {
+        autos.phones_alert()
+    } else {
+        autos.phones()
+    };
     // The house sees it when asked, or when a channel asked has nobody to
     // reach (no Telegram bot, no paired phone, no speaker): a message is
     // never lost. A message that reaches the phone is not shown twice.
@@ -693,49 +824,113 @@ async fn notify(
         });
     }
     let mut failures = Vec::new();
-    let mut say = async |points: Vec<PointId>, text: String, what: &str| {
-        for point in points {
-            if let Err(e) = autos
-                .0
-                .hub
-                .command(
-                    &point,
-                    Value::Text(text.clone().into()),
-                    Origin::Automation,
-                    Some(a.name.clone()),
-                )
+    let mut note = None;
+    // The camera's image, once for every channel that carries one; only when
+    // one of them is asked. Late or missing, the text leaves without it.
+    let picture = match image {
+        Some(camera)
+            if channels.contains(&Channel::Telegram) || channels.contains(&Channel::Telephone) =>
+        {
+            snapshot(autos, camera)
                 .await
-            {
-                failures.push(tr!(
-                    "moteur.canal.echec",
-                    canal = what,
-                    point = point,
-                    erreur = e
-                ));
-            }
+                .map_err(|why| note = Some(why))
+                .ok()
         }
+        _ => None,
     };
+    let mut say =
+        async |points: Vec<PointId>, text: String, what: &str, picture: Option<&Arc<Image>>| {
+            for point in points {
+                let value = Value::Text(text.clone().into());
+                let hub = &autos.0.hub;
+                let sent = match picture {
+                    Some(image) => {
+                        hub.command_with_image(
+                            &point,
+                            value,
+                            Origin::Automation,
+                            Some(a.name.clone()),
+                            Arc::clone(image),
+                        )
+                        .await
+                    }
+                    None => {
+                        hub.command(&point, value, Origin::Automation, Some(a.name.clone()))
+                            .await
+                    }
+                };
+                if let Err(e) = sent {
+                    failures.push(tr!(
+                        "moteur.canal.echec",
+                        canal = what,
+                        point = point,
+                        erreur = e
+                    ));
+                }
+            }
+        };
     if channels.contains(&Channel::Voix) {
         let text: String = message.chars().take(500).collect();
-        say(autos.speakers(), text, &tr!("moteur.canal.annonce")).await;
+        say(autos.speakers(), text, &tr!("moteur.canal.annonce"), None).await;
     }
     let heading = title.unwrap_or_else(|| a.name.clone());
     if channels.contains(&Channel::Telegram) {
-        say(messengers, format!("{heading}\n{message}"), "Telegram").await;
+        say(
+            messengers,
+            format!("{heading}\n{message}"),
+            "Telegram",
+            picture.as_ref(),
+        )
+        .await;
     }
     if channels.contains(&Channel::Telephone) {
         say(
             phones,
             format!("{heading}\n{message}"),
             &tr!("moteur.canal.telephone"),
+            picture.as_ref(),
         )
         .await;
     }
     if failures.is_empty() {
-        Ok(())
+        Ok(note)
     } else {
         anyhow::bail!("{}", fold(failures, "moteur.liste.point_virgule"))
     }
+}
+
+/// How long a message waits for its camera's image: the text matters more.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
+
+/// One image from `camera` for a message, or why it goes without (the
+/// step says so; the text leaves all the same).
+async fn snapshot(autos: &Automations, camera: &str) -> Result<Arc<Image>, String> {
+    let device = DeviceId::from(camera);
+    // Read again as it leaves: a camera moved into a protected room since
+    // the approval (and not listed by hand) gives no image.
+    if let Some(protection) = autos.0.hub.notify_image_refused(&device) {
+        tracing::warn!(
+            camera,
+            protection,
+            "notify: protected camera, message sent without its image"
+        );
+        return Err(tr!(
+            "moteur.canal.sans_image",
+            camera = camera,
+            erreur = tr!("moteur.canal.image_protegee", piece = protection)
+        ));
+    }
+    let why = match tokio::time::timeout(SNAPSHOT_WAIT, autos.0.hub.camera_image(&device)).await {
+        Ok(Ok(image)) => return Ok(Arc::new(image)),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => tr!("moteur.canal.image_trop_lente"),
+    };
+    tracing::warn!(camera, why, "notify: message sent without its image");
+    Err(tr!(
+        "moteur.canal.sans_image",
+        camera = camera,
+        erreur = why
+    ))
 }
 
 #[cfg(test)]

@@ -22,3 +22,6 @@ options = ["host", "port", "poll_seconds"]
 [origin]
 reused = "aucun code repris : API locale zenSDK (GET /properties/report, POST /properties/write) observée sur un vrai SolarFlow 1600 AC+"
 author = "agent"
+
+[[fixture]]
+file = "fixtures/report.json"

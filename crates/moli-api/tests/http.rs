@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use moli_core::{Access, Device, InstanceId, Kind, PointSpec, Semantic, Value};
+use moli_core::{Access, Device, DeviceId, InstanceId, Kind, PointId, PointSpec, Semantic, Value};
 use moli_runtime::{BoxFuture, Driver, DriverCtx, Hub, HubOptions, spawn_driver};
 use serde_json::{Value as Json, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,6 +51,73 @@ impl Driver for Lamp {
     }
 }
 
+/// A stand-in Tesla driver: it publishes the account device with its internal
+/// credential points (text, config, neither readable nor writable) and
+/// answers the redacted sign-in / sign-out commands, without touching Tesla.
+struct TeslaFake;
+
+impl Driver for TeslaFake {
+    fn kind(&self) -> &'static str {
+        "tesla"
+    }
+
+    fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let id = ctx.device_id("account");
+            ctx.upsert_device(Device {
+                id: id.clone(),
+                instance: ctx.instance().clone(),
+                native_name: "account".into(),
+                manufacturer: Some("Tesla".into()),
+                model: None,
+                description: None,
+                native_room: None,
+                members: Vec::new(),
+                points: vec![
+                    PointSpec {
+                        key: "status".into(),
+                        label: "Status".into(),
+                        kind: Kind::Text,
+                        access: Access {
+                            read: true,
+                            write: false,
+                        },
+                        unit: None,
+                        semantic: Semantic::Config,
+                    },
+                    internal_point("sign_in_url"),
+                    internal_point("sign_in"),
+                    internal_point("sign_out"),
+                ],
+            });
+            ctx.set_availability(&id, true);
+            ctx.set_state(&id, "status", Value::Text("sign_in".into()));
+            ctx.ready();
+            while let Some(cmd) = ctx.next_command().await {
+                ctx.set_state(&cmd.device.id, &cmd.key, cmd.value.clone());
+                cmd.reply(Ok(()));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The internal credential-point shape the redacted path accepts: text,
+/// config, neither readable nor writable through the normal surfaces.
+fn internal_point(key: &str) -> PointSpec {
+    PointSpec {
+        key: key.into(),
+        label: key.into(),
+        kind: Kind::Text,
+        access: Access {
+            read: false,
+            write: false,
+        },
+        unit: None,
+        semantic: Semantic::Config,
+    }
+}
+
 async fn server() -> (String, Hub) {
     let hub = lamp_hub().await;
     let addr = serve(&hub, &moli_api::Options::default()).await;
@@ -69,6 +136,28 @@ async fn lamp_hub() -> Hub {
     for _ in 0..200 {
         if hub.stats().drivers_running == 1 {
             break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hub
+}
+
+/// The lamp hub plus a fake tesla-kind driver (instance `t1`) publishing the
+/// account device: the redacted sign-in / sign-out commands have a live
+/// target, so the tests can prove the value reaches the driver while the
+/// journal stays null.
+async fn tesla_hub() -> Hub {
+    let hub = lamp_hub().await;
+    spawn_driver(
+        &hub,
+        InstanceId::from("t1"),
+        Arc::new(TeslaFake),
+        CancellationToken::new(),
+    );
+    let status = PointId::new(&DeviceId::new(&InstanceId::from("t1"), "account"), "status");
+    for _ in 0..400 {
+        if hub.state(&status).is_some() {
+            return hub;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -191,6 +280,7 @@ async fn an_approved_routine_runs_from_the_household_dashboard_without_a_code() 
     .unwrap();
     let person = Actor {
         human: true,
+        admin: false,
         author: Author::Human,
     };
     let routine: Automation = serde_json::from_value(json!({
@@ -1214,6 +1304,136 @@ async fn a_guest_reads_and_commands_its_rooms_only() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
+/// Groups (`grp:`): one of the guest room's lamp and a lamp in no room,
+/// and one of the guest room's lamp alone.
+struct GuestGroups;
+
+impl Driver for GuestGroups {
+    fn kind(&self) -> &'static str {
+        "fake"
+    }
+
+    fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let loose = ctx.device_id("loose");
+            let lamp = moli_core::DeviceId::from("fake:lamp");
+            for (id, members) in [
+                (loose.clone(), Vec::new()),
+                (ctx.device_id("mixed"), vec![lamp.clone(), loose.clone()]),
+                (ctx.device_id("room"), vec![lamp.clone()]),
+            ] {
+                ctx.upsert_device(Device {
+                    id: id.clone(),
+                    instance: ctx.instance().clone(),
+                    native_name: id.to_string().into(),
+                    manufacturer: None,
+                    model: None,
+                    description: None,
+                    native_room: None,
+                    members,
+                    points: vec![PointSpec {
+                        key: "state".into(),
+                        label: "State".into(),
+                        kind: Kind::Binary,
+                        access: Access {
+                            read: true,
+                            write: true,
+                        },
+                        unit: None,
+                        semantic: Semantic::OnOff,
+                    }],
+                });
+                ctx.set_state(&id, "state", Value::Bool(false));
+            }
+            ctx.ready();
+            while let Some(cmd) = ctx.next_command().await {
+                ctx.set_state(&cmd.device.id, &cmd.key, cmd.value.clone());
+                cmd.reply(Ok(()));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A guest commands a group of its room's lamps, never one that also
+/// reaches a lamp in no room (#413).
+#[tokio::test]
+async fn a_guest_never_reaches_beyond_its_rooms_through_a_group() {
+    let house = guest_house("guest-groups", |_| {}).await;
+    let cancel = CancellationToken::new();
+    let _task = spawn_driver(
+        &house.hub,
+        InstanceId::from("grp"),
+        Arc::new(GuestGroups),
+        cancel.clone(),
+    );
+    for _ in 0..200 {
+        if house.hub.stats().drivers_running == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (addr, guest) = (&house.addr, &house.guest);
+    let (status, body) = request_with(addr, "GET", "/api/devices", None, guest).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        device_ids(&serde_json::from_str(&body).unwrap()),
+        ["fake:lamp", "grp:room"]
+    );
+    for (point, expected) in [("grp:room/state", 200), ("grp:mixed/state", 403)] {
+        let order = json!({ "point": point, "value": true });
+        let (status, body) = request_with(addr, "POST", "/api/command", Some(&order), guest).await;
+        assert_eq!(status, expected, "{point}: {body}");
+    }
+    assert_eq!(
+        house.hub.state(&"grp:loose/state".into()).unwrap().value,
+        Value::Bool(false)
+    );
+    cancel.cancel();
+    let _ = std::fs::remove_dir_all(&house.dir);
+}
+
+/// The house's own cards (home.json `cards`, #343): served bounded, and to
+/// a guest without what it does not see, never naming it.
+#[tokio::test]
+async fn a_guest_sees_a_house_card_without_what_it_cannot_see() {
+    let house = guest_house("guest-cards", |_| {}).await;
+    let card = json!({ "cards": [{
+        "id": "entree", "title": "Entrée", "icon": "gate",
+        "rows": [
+            [{ "point": "fake:lamp/state", "name": "Lampe invité" },
+             { "point": "salon:lamp/state", "name": "Lampe du salon" }],
+            [{ "device": "parti:1", "name": "Disparu" }]
+        ]
+    }]});
+    std::fs::write(house.dir.join("home.json"), card.to_string()).unwrap();
+    let (status, body) = request_with(&house.addr, "GET", "/api/home", None, &house.guest).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Lampe invité"), "{body}");
+    assert!(
+        !body.contains("Lampe du salon"),
+        "a room the guest has not: not named"
+    );
+    assert!(
+        !body.contains("Disparu"),
+        "lost or hidden: the guest cannot tell"
+    );
+    let (status, body) = request_with(&house.addr, "GET", "/api/home", None, &house.pin).await;
+    assert_eq!(status, 200, "{body}");
+    let home: Json = serde_json::from_str(&body).unwrap();
+    let rows = &home["cards"][0]["rows"];
+    assert_eq!(
+        rows[0].as_array().unwrap().len(),
+        2,
+        "the house sees it all"
+    );
+    assert_eq!(rows[1][0]["missing"], true, "a lost device: unavailable");
+    for (cancel, _) in &house.drivers {
+        cancel.cancel();
+    }
+    let _ = std::fs::remove_dir_all(&house.dir);
+}
+
 /// A live stream kept open: the connection, and what was read of it.
 struct Live {
     stream: tokio::net::TcpStream,
@@ -1259,13 +1479,21 @@ impl Live {
         }
     }
 
-    /// The next event: its name and its data.
+    /// The next event: its name and its data (pings, which carry nothing,
+    /// are skipped).
     async fn next(&mut self) -> (String, Json) {
         loop {
             let text = match std::str::from_utf8(&self.read) {
                 Ok(text) => text,
                 Err(e) => std::str::from_utf8(&self.read[..e.valid_up_to()]).unwrap(),
             };
+            if let Some(start) = text.find("event: ping\n")
+                && text.find("event: ") == Some(start)
+                && let Some(end) = text[start..].find("\n\n")
+            {
+                self.read.drain(..start + end + 2);
+                continue;
+            }
             if let Some(start) = text.find("event: ") {
                 let rest = &text[start + 7..];
                 if let Some((name, rest)) = rest.split_once('\n')
@@ -1281,6 +1509,209 @@ impl Live {
             self.more().await;
         }
     }
+}
+
+#[tokio::test]
+async fn mascot_appearance_is_persisted_and_sent_after_the_snapshot() {
+    const PATH: &str = "/api/assistant/mascot";
+    let dir = std::env::temp_dir().join(format!("moli-mascot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prefs_file = dir.join("assistant.json");
+    std::fs::write(
+        &prefs_file,
+        br#"{"voice":"nova","style":"doux","pace":"normal"}"#,
+    )
+    .unwrap();
+    let hub = Hub::new(HubOptions::default()).unwrap();
+    let assistant = mascot_assistant(&hub);
+    assistant.load_voice_prefs(prefs_file.clone());
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            assistant: Some(assistant.clone()),
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let (status, body) = request(&addr, "GET", PATH, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap(),
+        json!({"outfit":"classic","accent":"amber"})
+    );
+    let patch = json!({"outfit":"christmas"});
+    let (_, mut household) = live(&addr, "/api/events", "").await;
+    assert_eq!(household.next().await.0, "snapshot");
+    assert_eq!(
+        household.next().await,
+        (
+            "event".into(),
+            json!({"type":"mascot_appearance","outfit":"classic","accent":"amber"})
+        )
+    );
+    let (status, body) = request(&addr, "PUT", PATH, Some(&patch)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        household.next().await,
+        (
+            "event".into(),
+            json!({"type":"mascot_appearance","outfit":"christmas","accent":"amber"})
+        )
+    );
+    assistant
+        .set_voice_prefs(Some("sage"), None, None)
+        .await
+        .unwrap();
+    let stored: Json = serde_json::from_slice(&std::fs::read(&prefs_file).unwrap()).unwrap();
+    assert_eq!(stored["voice"], "sage");
+    assert_eq!(stored["style"], "doux");
+    assert_eq!(stored["pace"], "normal");
+    let restarted = mascot_assistant(&hub);
+    restarted.load_voice_prefs(prefs_file);
+    assert_eq!(restarted.settings()["voice"], "sage");
+    let restarted_addr = serve(
+        &hub,
+        &moli_api::Options {
+            assistant: Some(restarted),
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let (_, mut household) = live(&restarted_addr, "/api/events", "").await;
+    assert_eq!(household.next().await.0, "snapshot");
+    assert_eq!(
+        household.next().await,
+        (
+            "event".into(),
+            json!({"type":"mascot_appearance","outfit":"christmas","accent":"amber"})
+        )
+    );
+    for patch in [
+        json!({"outfit":"summer"}),
+        json!({"color":"rose"}),
+        json!({"accent":null}),
+        json!(["classic", "amber"]),
+    ] {
+        let (status, body) = request(&addr, "PUT", PATH, Some(&patch)).await;
+        assert_eq!(status, 422, "{patch}: {body}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn mascot_assistant(hub: &Hub) -> moli_assistant::Assistant {
+    moli_assistant::Assistant::new(
+        hub.clone(),
+        None,
+        None,
+        None,
+        serde_json::from_value(json!({})).unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn mascot_actions_are_validated_throttled_and_never_replayed() {
+    let hub = Hub::new(HubOptions::default()).unwrap();
+    let assistant = mascot_assistant(&hub);
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            assistant: Some(assistant),
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let (_, mut stream) = live(&addr, "/api/events", "").await;
+    assert_eq!(stream.next().await.0, "snapshot");
+    assert_eq!(stream.next().await.1["type"], "mascot_appearance");
+    let path = "/api/assistant/mascot/action";
+    for patch in [
+        json!({"action":"fly"}),
+        json!({"action":"wave", "url":"https://example.com"}),
+        json!(["wave"]),
+    ] {
+        assert_eq!(request(&addr, "POST", path, Some(&patch)).await.0, 422);
+    }
+    let action = json!({"action":"flip"});
+    let mut raw = hub.subscribe();
+    assert_eq!(request(&addr, "POST", path, Some(&action)).await.0, 204);
+    let (kind, event) = stream.next().await;
+    assert_eq!(kind, "event");
+    assert_eq!(event["type"], "mascot_action");
+    assert_eq!(event["action"], "flip");
+    assert!(!event["id"].as_str().unwrap().is_empty());
+    assert!(event["ts"].as_u64().unwrap().abs_diff(moli_core::now_ms()) < 5_000);
+    assert_eq!(event.as_object().unwrap().len(), 4);
+    assert_eq!(request(&addr, "POST", path, Some(&action)).await.0, 429);
+    assert_eq!(
+        serde_json::to_value(raw.try_recv().unwrap()).unwrap(),
+        event
+    );
+    assert!(raw.try_recv().is_err());
+    drop(stream);
+    let (_, mut stream) = live(&addr, "/api/events", "Last-Event-ID: previous\r\n").await;
+    let (kind, snapshot) = stream.next().await;
+    assert_eq!(kind, "snapshot");
+    assert!(snapshot.get("mascot_action").is_none());
+    assert_eq!(stream.next().await.1["type"], "mascot_appearance");
+    hub.mascot_appearance_changed(moli_core::MascotAppearance::default());
+    assert_eq!(stream.next().await.1["type"], "mascot_appearance");
+}
+
+#[tokio::test]
+async fn guests_cannot_access_the_mascot() {
+    const PATH: &str = "/api/assistant/mascot";
+    let house = guest_house("mascot-guest", |_| {}).await;
+    for (method, path, body) in [
+        ("GET", PATH, None),
+        ("PUT", PATH, Some(json!({"accent":"mint"}))),
+        (
+            "POST",
+            "/api/assistant/mascot/action",
+            Some(json!({"action":"flip"})),
+        ),
+    ] {
+        assert_eq!(
+            request_with(&house.addr, method, path, body.as_ref(), &house.guest)
+                .await
+                .0,
+            403
+        );
+    }
+    let (status, mut guest) = live(&house.addr, "/api/events", &house.guest).await;
+    assert_eq!(status, 200);
+    assert_eq!(guest.next().await.0, "snapshot");
+    house
+        .hub
+        .mascot_appearance_changed(moli_core::MascotAppearance::default());
+    house
+        .hub
+        .mascot_action("opaque".into(), moli_core::MascotAction::Wave);
+    house
+        .hub
+        .command(
+            &"fake:lamp/state".into(),
+            Value::Bool(true),
+            moli_core::Origin::Ui,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(guest.next().await.1["type"], "state");
+    let _ = std::fs::remove_dir_all(&house.dir);
+}
+
+/// The live stream pings right after its snapshot: a page learns at once
+/// that this hub pings, and may then take its silence for a dead link.
+#[tokio::test]
+async fn the_live_stream_pings_after_its_snapshot() {
+    let (addr, _hub) = server().await;
+    let (status, mut live) = live(&addr, "/api/events", "").await;
+    assert_eq!(status, 200);
+    live.until("event: ping\n").await;
+    let text = String::from_utf8_lossy(&live.read);
+    let snapshot = text.find("event: snapshot\n").expect("a snapshot first");
+    assert!(snapshot < text.find("event: ping\n").unwrap());
 }
 
 /// The live stream of a guest: its rooms' devices and changes, never the
@@ -3169,8 +3600,9 @@ async fn airzone_fresh_code_attempts_share_the_session_lockout() {
 
 // ---- garde-fous du MCP (D103 à D105) ----------------------------------------------
 
-/// The 11 tools that only read, and the 3 that write.
-const MCP_READS: [&str; 11] = [
+/// The tools that only read (scope `lire`), and those that write, without
+/// the pantry's (absent from a house without `[pantry]`).
+const MCP_READS: [&str; 17] = [
     "system_status",
     "list_devices",
     "get_device",
@@ -3182,8 +3614,24 @@ const MCP_READS: [&str; 11] = [
     "get_automation",
     "test_automation",
     "history_sql",
+    "list_rooms",
+    "list_ambiances",
+    "list_people",
+    "list_catalogue",
+    "check_profile",
+    "list_changes",
 ];
-const MCP_WRITES: [&str; 3] = ["send_command", "set_label", "save_automation_draft"];
+const MCP_WRITES: [&str; 9] = [
+    "send_command",
+    "apply_ambiance",
+    "set_label",
+    "rename_room",
+    "save_automation_draft",
+    "approve_automation",
+    "decide_request",
+    "undo_change",
+    "undo_session",
+];
 
 /// `tools/list` on `path`: each tool's name and annotations.
 async fn mcp_tools(addr: &str, path: &str) -> Vec<(String, Json)> {
@@ -3300,6 +3748,8 @@ async fn mcp_readonly_route_refuses_every_write() {
             "save_automation_draft",
             json!({"automation": {}, "actor": "test-agent"}),
         ),
+        (7, "approve_automation", json!({"id": "soir"})),
+        (8, "decide_request", json!({"id": 1, "approve": true})),
     ] {
         let (_, body) = request(
             &addr,
@@ -3410,8 +3860,8 @@ async fn only_a_person_adds_a_device_never_an_agent_nor_the_tablet_without_its_c
         device_setup: Some(setup.clone()),
         ..moli_api::Options::default()
     };
-    let probe = json!({"host":"192.168.1.40"});
-    let install = json!({"host":"192.168.1.40","identity":"abc","name":"Lampe"});
+    let probe = json!({"host":"192.168.50.40"});
+    let install = json!({"host":"192.168.50.40","identity":"abc","name":"Lampe"});
     let routes = [
         ("/api/integrations/devices/probe", &probe),
         ("/api/integrations/devices", &install),
@@ -3445,4 +3895,847 @@ async fn only_a_person_adds_a_device_never_an_agent_nor_the_tablet_without_its_c
         assert!(body.contains("silent"), "{route}: {body}");
     }
     assert_eq!(setup.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn the_household_reads_the_calendars_ahead_and_a_guest_does_not() {
+    let data =
+        std::env::temp_dir().join(format!("moli-http-calendar-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(data.join("calendars")).unwrap();
+    std::fs::write(
+        data.join("calendars/conges.ics"),
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Congés\r\n\
+         DTSTART;VALUE=DATE:20990302\r\nDTEND;VALUE=DATE:20990307\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    )
+    .unwrap();
+    let declared = |id: &str, quiet: bool| moli_calendar::CalendarConfig {
+        id: id.into(),
+        name: id.into(),
+        file: Some(format!("calendars/{id}.ics")),
+        quiet,
+        online: false,
+        color: None,
+        person: None,
+    };
+    let mut online = declared("famille", false);
+    online.online = true;
+    online.file = None;
+    let config = moli_calendar::Config {
+        timezone: "Europe/Paris".into(),
+        alsace_moselle: false,
+        calendars: vec![declared("conges", false), declared("absent", true), online],
+        school_holidays_quiet: false,
+    };
+    let calendar = Arc::new(moli_calendar::Calendar::new(config, &data).unwrap());
+    let house = guest_house("calendars", |options| {
+        options.calendars = vec![(InstanceId::from("calendrier"), calendar)];
+    })
+    .await;
+
+    let (status, body) = request(&house.addr, "GET", "/api/calendars", None).await;
+    assert_eq!(status, 200, "{body}");
+    let ahead: Json = serde_json::from_str(&body).unwrap();
+    assert!(ahead["today"].is_string() && ahead["until"].is_string());
+    let calendars = ahead["calendars"].as_array().unwrap();
+    assert_eq!(calendars.len(), 3);
+    assert_eq!(calendars[0]["instance"], "calendrier");
+    assert_eq!(calendars[0]["id"], "conges");
+    assert_eq!(calendars[0]["read"], true);
+    // 2099: beyond the twelve months, so not listed.
+    assert_eq!(calendars[0]["events"], json!([]));
+    assert_eq!(calendars[1]["read"], false);
+    assert_eq!(calendars[1]["quiet"], true);
+    assert!(calendars[1]["problem"].is_string());
+    // Some public holiday always falls within twelve months.
+    assert!(!ahead["holidays"].as_array().unwrap().is_empty());
+
+    let (status, _) = request_with(&house.addr, "GET", "/api/calendars", None, &house.guest).await;
+    assert_eq!(status, 403, "a guest does not read the house's calendars");
+
+    // The calendar page: the days asked for, at their hours.
+    let (status, body) = request(
+        &house.addr,
+        "GET",
+        "/api/agenda?from=2099-03-01&days=7",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let agenda: Json = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (agenda["from"].as_str(), agenda["to"].as_str()),
+        (Some("2099-03-01"), Some("2099-03-08"))
+    );
+    let events = agenda["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{body}");
+    assert_eq!(events[0]["name"], "Congés");
+    assert_eq!(events[0]["calendar"], "conges");
+    assert_eq!(events[0]["all_day"], true);
+    assert_eq!(
+        (events[0]["start"].as_str(), events[0]["end"].as_str()),
+        (Some("2099-03-02"), Some("2099-03-07"))
+    );
+    assert_eq!(
+        agenda["calendars"][2]["address"], false,
+        "no address given yet"
+    );
+    let (status, _) = request(&house.addr, "GET", "/api/agenda?from=demain", None).await;
+    assert_eq!(status, 400);
+    let (status, _) = request_with(&house.addr, "GET", "/api/agenda", None, &house.guest).await;
+    assert_eq!(status, 403, "a guest does not read the agenda");
+
+    // Its address: only a person gives it, only for an online calendar, and it is never sent back.
+    let address = json!({ "instance": "calendrier", "id": "famille", "url": "webcal://calendar.example.org/private-1234/basic.ics" });
+    let (status, _) = request(&house.addr, "PUT", "/api/calendars/online", Some(&address)).await;
+    assert_eq!(status, 403, "an agent does not give an address");
+    let human = format!(
+        "{}x-moli-origin: ui
+",
+        pin_session(&house.addr, "482915").await
+    );
+    let (status, body) = request_with(
+        &house.addr,
+        "PUT",
+        "/api/calendars/online",
+        Some(&address),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let wrong = json!({ "instance": "calendrier", "id": "conges", "url": "https://calendar.example.org/a.ics" });
+    let (status, _) = request_with(
+        &house.addr,
+        "PUT",
+        "/api/calendars/online",
+        Some(&wrong),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 404, "a calendar read from a file has no address");
+    let bad =
+        json!({ "instance": "calendrier", "id": "famille", "url": "calendrier de la famille" });
+    let (status, _) = request_with(
+        &house.addr,
+        "PUT",
+        "/api/calendars/online",
+        Some(&bad),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 422);
+    let (status, body) = request(&house.addr, "GET", "/api/agenda?from=2099-03-01", None).await;
+    assert_eq!(status, 200);
+    assert!(
+        !body.contains("private-1234"),
+        "the address is never sent back"
+    );
+    let agenda: Json = serde_json::from_str(&body).unwrap();
+    assert_eq!(agenda["calendars"][2]["address"], true);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn a_brick_is_switched_by_a_person_for_the_whole_house() {
+    let (addr, hub, path, human) = visibility_house("bricks").await;
+    std::fs::write(&path, r#"{"rooms":[{"name":"Salon"}]}"#).unwrap();
+    for headers in ["", "X-Moli-Origin: ui\r\n"] {
+        let (status, _) = request_with(
+            &addr,
+            "PUT",
+            "/api/bricks/plan",
+            Some(&json!({"on": false})),
+            headers,
+        )
+        .await;
+        assert_eq!(status, 403, "a person on the dashboard only");
+    }
+    let mut events = hub.subscribe();
+    let (status, body) = request_with(
+        &addr,
+        "PUT",
+        "/api/bricks/plan",
+        Some(&json!({"on": false})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let saved: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"rooms":[{"name":"Salon"}], "bricks":{"off":["plan"]}})
+    );
+    let mut notified = false;
+    while let Ok(event) = events.try_recv() {
+        notified |= serde_json::to_value(event).unwrap()["type"] == "layout_changed";
+    }
+    assert!(notified, "the other screens reload the layout");
+    let (status, body) = request_with(&addr, "GET", "/api/home", None, &human).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["bricks"],
+        json!({"off":["plan"]})
+    );
+    let (status, _) = request_with(
+        &addr,
+        "PUT",
+        "/api/bricks/plan",
+        Some(&json!({"on": true})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let saved: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["bricks"], json!({"off":[]}));
+    for (id, change) in [
+        ("Plan", json!({"on": true})),
+        ("a%20b", json!({"on": true})),
+        ("plan", json!({"on": "yes"})),
+        ("plan", json!({"on": true, "extra": 1})),
+    ] {
+        let (status, _) = request_with(
+            &addr,
+            "PUT",
+            &format!("/api/bricks/{id}"),
+            Some(&change),
+            &human,
+        )
+        .await;
+        assert_eq!(status, 422, "{id} {change}");
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[allow(clippy::too_many_lines)] // one block per gate, PIN and redaction assertion
+#[tokio::test]
+async fn tesla_setup_requires_owner_and_a_fresh_code_in_the_request_not_only_a_session() {
+    let hub = tesla_hub().await;
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            ui_pin: Some(moli_api::UiPin::new("482915")),
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let base = "/api/integrations/tesla/t1";
+
+    // No session: the gate refuses even a declared UI origin, on all three
+    // routes.
+    assert_eq!(
+        request_with(&addr, "GET", base, None, "x-moli-origin: ui\r\n")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        request_with(
+            &addr,
+            "POST",
+            &format!("{base}/sign-in"),
+            Some(&json!({"code":"abc","pin":"482915"})),
+            "x-moli-origin: ui\r\n"
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        request_with(
+            &addr,
+            "POST",
+            &format!("{base}/sign-out"),
+            Some(&json!({"pin":"482915"})),
+            "x-moli-origin: ui\r\n"
+        )
+        .await
+        .0,
+        403
+    );
+
+    let session = pin_session(&addr, "482915").await;
+    let human = format!("{session}x-moli-origin: ui\r\n");
+
+    // Owner session, read-only: the tesla driver is running, so the status
+    // route answers 200 with the account's status point (waiting for a
+    // sign-in) and the (empty) sign-in URL.
+    let (status, body) = request_with(&addr, "GET", base, None, &human).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["status"],
+        "sign_in"
+    );
+
+    // A non-tesla instance (the lamp driver's): the status route has no
+    // account device to read, and the two write routes must refuse at the
+    // kind gate — before any PIN budget is spent — because the redacted
+    // command may only ever reach a tesla-kind driver.
+    let (status, body) =
+        request_with(&addr, "GET", "/api/integrations/tesla/fake", None, &human).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "driver_not_running"
+    );
+    for (path, payload) in [
+        (
+            "/api/integrations/tesla/fake/sign-in",
+            json!({"code":"abc","pin":"482915"}),
+        ),
+        (
+            "/api/integrations/tesla/fake/sign-out",
+            json!({"pin":"482915"}),
+        ),
+    ] {
+        let (status, body) = request_with(&addr, "POST", path, Some(&payload), &human).await;
+        assert_eq!(status, 503, "{path}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Json>(&body).unwrap()["error"],
+            "driver_not_running",
+            "{path}: the kind gate must fire before any PIN budget is spent"
+        );
+    }
+
+    // Write without a fresh PIN in the body: refused before touching the
+    // driver.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code":"abc"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "pin_required"
+    );
+
+    // Wrong PIN: 401.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code":"abc","pin":"000000"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "invalid_pin"
+    );
+
+    // Empty code: 422.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code":"   ","pin":"482915"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+
+    // Owner + fresh PIN: the pasted address reaches the driver redacted —
+    // the 200 proves the command completed on the live driver, the driver
+    // echo proves the real value arrived, and the journal entry must carry
+    // a null value, never the pasted code.
+    let pasted = "https://auth.tesla.com/authorize?code=SECRET-PASTED-CODE&state=xyz";
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code": pasted, "pin": "482915"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("SECRET-PASTED-CODE"),
+        "the pasted code must never leak in the response: {body}"
+    );
+    // The driver really received the address: the fake driver echoes the
+    // command value into the state of the `sign_in` point.
+    let account = DeviceId::new(&InstanceId::from("t1"), "account");
+    let sign_in_point = PointId::new(&account, "sign_in");
+    assert_eq!(
+        hub.state(&sign_in_point).unwrap().value,
+        Value::Text(pasted.into())
+    );
+    let entry = serde_json::to_value(&hub.journal(1)[0]).unwrap();
+    assert_eq!(entry["action"]["kind"], "command");
+    assert_eq!(entry["action"]["value"], Json::Null);
+    assert_eq!(entry["origin"], "ui");
+    assert!(
+        !entry.to_string().contains("SECRET-PASTED-CODE"),
+        "the pasted code must never leak in the journal: {entry}"
+    );
+
+    // Sign-out: same PIN gate, same redaction.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-out"),
+        Some(&json!({})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "pin_required"
+    );
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-out"),
+        Some(&json!({"pin":"000000"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-out"),
+        Some(&json!({"pin":"482915"})),
+        &human,
+    )
+    .await;
+    // The driver accepts the sign-out: the command reaches the driver and
+    // the journal entry for it stays null.
+    assert_eq!(status, 200, "{body}");
+    let entry = serde_json::to_value(&hub.journal(1)[0]).unwrap();
+    assert_eq!(entry["action"]["kind"], "command");
+    assert_eq!(entry["action"]["value"], Json::Null);
+    assert_eq!(entry["origin"], "ui");
+}
+
+#[tokio::test]
+async fn tesla_setup_denies_non_owners_even_with_the_code() {
+    let hub = lamp_hub().await;
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            ui_pin: Some(moli_api::UiPin::new("482915")),
+            access: Some(
+                serde_json::from_value(
+                    json!({"team":"example","aud":"test-audience","owners":["owner@example.org"]}),
+                )
+                .unwrap(),
+            ),
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let human = format!(
+        "{}x-moli-origin: ui\r\n",
+        pin_session(&addr, "482915").await
+    );
+    let base = "/api/integrations/tesla/t1";
+    let sign_in = format!("{base}/sign-in");
+    let sign_out = format!("{base}/sign-out");
+    for (method, path, body) in [
+        ("GET", base, None),
+        (
+            "POST",
+            sign_in.as_str(),
+            Some(json!({"code":"abc","pin":"482915"})),
+        ),
+        ("POST", sign_out.as_str(), Some(json!({"pin":"482915"}))),
+    ] {
+        let (status, resp) = request_with(&addr, method, path, body.as_ref(), &human).await;
+        assert_eq!(status, 403, "{method} {path}: {resp}");
+        assert_eq!(
+            serde_json::from_str::<Json>(&resp).unwrap()["error"],
+            "owner_required"
+        );
+    }
+}
+/// A lamp (on/off only) and a dimmer, the dimmer's room protected: the
+/// address and the hub.
+async fn house_with_a_protected_room() -> (String, Hub) {
+    let hub = Hub::new(HubOptions {
+        guard: moli_runtime::guard::GuardPolicy {
+            protected_rooms: vec!["Chambre".into()],
+            ..moli_runtime::guard::GuardPolicy::default()
+        },
+        ..HubOptions::default()
+    })
+    .unwrap();
+    for (instance, driver) in [
+        ("fake", Arc::new(Lamp) as Arc<dyn Driver>),
+        ("dim", Arc::new(Dimmer)),
+    ] {
+        spawn_driver(
+            &hub,
+            InstanceId::from(instance),
+            driver,
+            CancellationToken::new(),
+        );
+    }
+    for _ in 0..200 {
+        if hub.device(&"dim:dimmer".into()).is_some() && hub.device(&"fake:lamp".into()).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let room = |room: &str| moli_runtime::LabelPatch {
+        name: None,
+        room: Some(room.into()),
+    };
+    let ui = moli_core::Origin::Ui;
+    hub.set_label(&"fake:lamp".into(), room("Salon"), ui, None)
+        .await
+        .unwrap();
+    hub.set_label(&"dim:dimmer".into(), room("Chambre"), ui, None)
+        .await
+        .unwrap();
+    let addr = serve(&hub, &moli_api::Options::default()).await;
+    (addr, hub)
+}
+
+/// `tools/call` on `/mcp`: the tool's JSON answer and whether it is an error.
+async fn mcp_call(addr: &str, name: &str, arguments: Json) -> (Json, bool) {
+    let call = rpc(
+        1,
+        "tools/call",
+        &json!({ "name": name, "arguments": arguments }),
+    );
+    let (status, body) = request(addr, "POST", "/mcp", Some(&call)).await;
+    assert_eq!(status, 200, "{body}");
+    let body: Json = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    let result = &body["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    let answer = serde_json::from_str(text).unwrap_or_else(|_| json!(text));
+    (answer, result["isError"] == json!(true))
+}
+
+/// The rooms, with the ones the guard protects: an agent knows beforehand
+/// where a person will have to approve.
+#[tokio::test]
+async fn mcp_lists_the_rooms_and_which_are_protected() {
+    let (addr, _hub) = house_with_a_protected_room().await;
+    let (answer, error) = mcp_call(&addr, "list_rooms", json!({})).await;
+    assert!(!error, "{answer}");
+    let rooms = answer["rooms"].as_array().unwrap();
+    let room = |name: &str| rooms.iter().find(|r| r["name"] == name).cloned().unwrap();
+    assert_eq!(room("Chambre")["protected"], json!(true), "{answer}");
+    assert_eq!(room("Salon")["protected"], json!(false), "{answer}");
+    assert_eq!(room("Salon")["devices"][0]["id"], json!("fake:lamp"));
+    assert_eq!(room("Chambre")["devices"][0]["id"], json!("dim:dimmer"));
+    assert_eq!(room("Chambre")["devices"][0]["protected"], json!(true));
+    assert_eq!(room("Salon")["devices"][0]["protected"], json!(false));
+}
+
+/// An ambiance by room: the lamps of an open room take it, a protected
+/// room's wait for a person, a plain switch is skipped.
+#[tokio::test]
+async fn mcp_applies_an_ambiance_under_the_guard() {
+    let (addr, hub) = house_with_a_protected_room().await;
+    let (answer, error) = mcp_call(&addr, "list_ambiances", json!({})).await;
+    assert!(!error, "{answer}");
+    assert!(
+        answer["ambiances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "lecture"),
+        "{answer}"
+    );
+
+    let (answer, error) = mcp_call(
+        &addr,
+        "apply_ambiance",
+        json!({ "room": "chambre", "ambiance": "lecture", "actor": "test-agent" }),
+    )
+    .await;
+    assert!(!error, "{answer}");
+    assert_eq!(answer["held"][0]["device"], json!("dim:dimmer"), "{answer}");
+    assert_eq!(
+        answer["status"],
+        json!("awaiting_human_approval"),
+        "{answer}"
+    );
+    assert_eq!(
+        hub.state(&"dim:dimmer/on".into()).map(|s| s.value),
+        Some(Value::Bool(false))
+    );
+
+    // A room with no lamp (a plain switch is none): said so.
+    let (answer, error) = mcp_call(
+        &addr,
+        "apply_ambiance",
+        json!({ "room": "Salon", "ambiance": "lecture" }),
+    )
+    .await;
+    assert!(error, "{answer}");
+    assert!(answer.to_string().contains("no light"), "{answer}");
+    // Named, a plain switch is skipped.
+    let (answer, error) = mcp_call(
+        &addr,
+        "apply_ambiance",
+        json!({ "lights": ["fake:lamp"], "ambiance": "lecture" }),
+    )
+    .await;
+    assert!(!error, "{answer}");
+    assert_eq!(answer["skipped"], json!(["fake:lamp"]), "{answer}");
+
+    // The dimmer in an open room takes it.
+    hub.set_label(
+        &"dim:dimmer".into(),
+        moli_runtime::LabelPatch {
+            name: None,
+            room: Some("Bureau".into()),
+        },
+        moli_core::Origin::Ui,
+        None,
+    )
+    .await
+    .unwrap();
+    let (answer, error) = mcp_call(
+        &addr,
+        "apply_ambiance",
+        json!({ "lights": ["dim:dimmer"], "ambiance": "lecture" }),
+    )
+    .await;
+    assert!(!error, "{answer}");
+    assert_eq!(answer["done"], json!(["dim:dimmer"]), "{answer}");
+    assert_eq!(
+        hub.state(&"dim:dimmer/on".into()).map(|s| s.value),
+        Some(Value::Bool(true))
+    );
+
+    for wrong in [
+        json!({ "ambiance": "lecture" }),
+        json!({ "room": "Bureau", "lights": ["dim:dimmer"], "ambiance": "lecture" }),
+        json!({ "room": "Bureau" }),
+        json!({ "room": "Bureau", "ambiance": "nulle-part" }),
+        json!({ "room": "Grenier", "ambiance": "lecture" }),
+    ] {
+        let (answer, error) = mcp_call(&addr, "apply_ambiance", wrong.clone()).await;
+        assert!(error, "{wrong}: {answer}");
+    }
+}
+
+/// Renaming a room moves each of its devices as `set_label` would: never
+/// out of a protected room.
+#[tokio::test]
+async fn mcp_renames_a_room_but_never_takes_a_device_out_of_a_protected_one() {
+    let (addr, hub) = house_with_a_protected_room().await;
+    let room = |id: &str| hub.device(&id.into()).unwrap().label.room;
+
+    let (answer, error) = mcp_call(
+        &addr,
+        "rename_room",
+        json!({ "from": "salon", "to": "Séjour", "actor": "test-agent" }),
+    )
+    .await;
+    assert!(!error, "{answer}");
+    assert_eq!(answer["moved"], json!(["fake:lamp"]), "{answer}");
+    assert_eq!(room("fake:lamp").as_deref(), Some("Séjour"));
+
+    let (answer, error) = mcp_call(
+        &addr,
+        "rename_room",
+        json!({ "from": "Chambre", "to": "Bureau" }),
+    )
+    .await;
+    // Nothing moved: an error, so the agent never says it is done.
+    assert!(error, "{answer}");
+    assert!(answer.to_string().contains("dim:dimmer"), "{answer}");
+    assert_eq!(room("dim:dimmer").as_deref(), Some("Chambre"));
+
+    for wrong in [
+        json!({ "from": "Grenier", "to": "Bureau" }),
+        json!({ "from": "Séjour", "to": "  " }),
+    ] {
+        let (answer, error) = mcp_call(&addr, "rename_room", wrong.clone()).await;
+        assert!(error, "{wrong}: {answer}");
+    }
+}
+
+/// The people, by name and role: nothing of where they are, nothing of how
+/// they sign in.
+#[tokio::test]
+async fn mcp_lists_the_people_without_their_whereabouts_nor_their_logins() {
+    let dir = std::env::temp_dir().join(format!("moli-http-mcp-people-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = lamp_hub().await;
+    let options = moli_api::Options {
+        ui_pin: Some(moli_api::UiPin::new("482915")),
+        home_path: Some(dir.join("home.json")),
+        ..moli_api::Options::default()
+    };
+    let addr = serve(&hub, &options).await;
+    let pin = pin_session(&addr, "482915").await;
+    let sam = json!({ "name": "Sam", "role": "member", "emails": ["s.martin@example.com"] });
+    let (status, body) = request_with(&addr, "POST", "/api/people", Some(&sam), &pin).await;
+    assert_eq!(status, 201, "{body}");
+    let (answer, error) = mcp_call(&addr, "list_people", json!({})).await;
+    assert!(!error, "{answer}");
+    let people = answer["people"].as_array().unwrap();
+    let sam = people.iter().find(|p| p["name"] == "Sam").unwrap();
+    assert_eq!(sam["role"], json!("member"), "{answer}");
+    // An owner of `[server.access]` is first named after their e-mail: not
+    // that name, nor an id drawn from it.
+    let jean =
+        json!({ "name": "Jean.dupont", "role": "member", "emails": ["jean.dupont@example.com"] });
+    let (status, body) = request_with(&addr, "POST", "/api/people", Some(&jean), &pin).await;
+    assert_eq!(status, 201, "{body}");
+    let (answer, _) = mcp_call(&addr, "list_people", json!({})).await;
+    let text = answer.to_string();
+    assert_eq!(answer["people"].as_array().unwrap().len(), 2, "{answer}");
+    for private in [
+        "example.com",
+        "emails",
+        "macs",
+        "zones",
+        "password",
+        "jean",
+        "Jean",
+        "\"id\"",
+    ] {
+        assert!(!text.contains(private), "{private}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The catalogue's profiles, and a profile an agent wrote checked like
+/// `moli-os profile check` would, without a request on the network.
+#[tokio::test]
+async fn mcp_reads_the_catalogue_and_checks_a_profile() {
+    let (addr, _hub) = server().await;
+    let (answer, error) = mcp_call(&addr, "list_catalogue", json!({})).await;
+    assert!(!error, "{answer}");
+    let profiles = answer["profiles"].as_array().unwrap();
+    let plug = profiles
+        .iter()
+        .find(|p| p["id"] == "meross-mss310")
+        .unwrap_or_else(|| panic!("{answer}"));
+    assert!(
+        plug["recognize"].as_array().is_some_and(|r| !r.is_empty()),
+        "{plug}"
+    );
+
+    let good = moli_profile::builtin("tempo").unwrap();
+    let (answer, error) = mcp_call(&addr, "check_profile", json!({ "profile": good })).await;
+    assert!(!error, "{answer}");
+    assert_eq!(answer["ok"], json!(true), "{answer}");
+    assert_eq!(answer["id"], json!("tempo"), "{answer}");
+    assert!(
+        answer["points"].as_array().is_some_and(|p| !p.is_empty()),
+        "{answer}"
+    );
+
+    let (answer, error) = mcp_call(
+        &addr,
+        "check_profile",
+        json!({ "profile": "[profile]
+id = \"essai\"
+name = \"Essai\"
+" }),
+    )
+    .await;
+    assert!(!error, "{answer}");
+    assert_eq!(answer["ok"], json!(false), "{answer}");
+    assert!(
+        answer["error"].as_str().unwrap().contains("request"),
+        "{answer}"
+    );
+
+    let (answer, error) = mcp_call(
+        &addr,
+        "check_profile",
+        json!({ "profile": "x".repeat(70_000) }),
+    )
+    .await;
+    assert!(!error, "{answer}");
+    assert_eq!(answer["ok"], json!(false), "{answer}");
+}
+
+/// #343: a person puts one of the house's cards on the Accueil, or takes a
+/// card off; only `home` changes in the file written by hand; journaled.
+/// Without the code, nothing changes.
+#[tokio::test]
+async fn a_person_chooses_the_cards_of_the_accueil() {
+    let dir = std::env::temp_dir().join(format!("moli-http-home-cards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("home.json");
+    let written = "{\n  \"cards\": [{ \"id\": \"entrees\", \"title\": \"Entrées\", \"rows\": [] }],\n  \"outdoor\": \"z2m:x\"\n}\n";
+    std::fs::write(&file, written).unwrap();
+    let hub = Hub::new(HubOptions::default()).unwrap();
+    let options = moli_api::Options {
+        ui_pin: Some(moli_api::UiPin::new("482915")),
+        home_path: Some(file.clone()),
+        ..moli_api::Options::default()
+    };
+    let addr = serve(&hub, &options).await;
+    let pin = pin_session(&addr, "482915").await;
+
+    let (status, _) = request_with(&addr, "DELETE", "/api/home/cards/lights", None, "").await;
+    assert_eq!(status, 403, "a person with the code only");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+
+    // No list yet: taking the lights off writes the Accueil as it was, less them.
+    let (status, body) = request_with(&addr, "DELETE", "/api/home/cards/lights", None, &pin).await;
+    assert_eq!(status, 200, "{body}");
+    let after = serde_json::from_str::<Json>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        after["home"],
+        serde_json::json!([
+            "custom:entrees",
+            "warmth",
+            "energy",
+            "charts",
+            "routines",
+            "climate",
+            "robot",
+            "doorbell",
+            "remote",
+            "outdoor"
+        ])
+    );
+    assert_eq!(after["outdoor"], "z2m:x", "the rest of the file stays");
+    assert_eq!(after["cards"][0]["title"], "Entrées");
+    let (status, _) = request_with(
+        &addr,
+        "DELETE",
+        "/api/home/cards/custom:entrees",
+        None,
+        &pin,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, body) =
+        request_with(&addr, "POST", "/api/home/cards/custom:entrees", None, &pin).await;
+    assert_eq!(status, 200, "{body}");
+    let home =
+        serde_json::from_str::<Json>(&std::fs::read_to_string(&file).unwrap()).unwrap()["home"]
+            .clone();
+    assert_eq!(
+        home.as_array().unwrap().last().unwrap(),
+        "custom:entrees",
+        "back, at the end"
+    );
+    for unknown in ["custom:garage", "nimporte"] {
+        let (status, _) = request_with(
+            &addr,
+            "POST",
+            &format!("/api/home/cards/{unknown}"),
+            None,
+            &pin,
+        )
+        .await;
+        assert_eq!(status, 422, "{unknown}");
+    }
+    assert!(
+        hub.journal(10).iter().any(|e| matches!(&e.action,
+            moli_core::Action::Setting { name, .. } if name == "home.home")),
+        "journaled"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

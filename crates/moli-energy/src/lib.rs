@@ -8,16 +8,19 @@
 
 pub mod config;
 mod estimate;
+pub mod latest;
 pub mod load;
 pub mod meter;
+pub mod plugs;
 pub mod points;
 mod price;
 pub mod report;
+mod share;
 mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use jiff::tz::TimeZone;
 use moli_core::{Event, PointId, Unit, Value, now_ms};
@@ -49,7 +52,12 @@ struct Inner {
     hub: Hub,
     /// The house's price of a kWh, shared with the recorder.
     prices: HousePrices,
+    /// Live power of the meters that share a plug (W, ts), as the
+    /// recorder splits it.
+    shared: Shared,
 }
+
+type Shared = Arc<Mutex<HashMap<String, (f64, u64)>>>;
 
 /// A meter as the surfaces show it, with its live power if known.
 #[derive(Clone, Debug, Serialize)]
@@ -74,6 +82,12 @@ pub struct MeterInfo {
     /// Estimated from the light's model, not measured.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub estimated: bool,
+    /// Reports its hours a day late (Linky, GRDF): nothing for today yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
+    /// Its own price of a kWh (`price` in moli.toml).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<f64>,
 }
 
 /// The supplier's meter right now (`[energy.live]`).
@@ -274,6 +288,13 @@ pub struct Summary {
     /// This month at the pace so far.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub month_projection: Option<Amount>,
+    /// The gas this month at the pace so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gas_projection: Option<Amount>,
+    /// For each energy read a day late, its last day known: what a house
+    /// without a live measure looks at instead of « today ».
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last_days: Vec<latest::LastDay>,
     /// The subscription per month, for an estimated bill.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monthly_fee: Option<f64>,
@@ -309,6 +330,18 @@ impl Energy {
         config: Config,
         cancel: CancellationToken,
     ) -> Result<(Self, JoinHandle<()>), EnergyError> {
+        Self::start_with_history(hub, path, config, cancel, None)
+    }
+
+    /// Like `start`, with the history: a plug shared with a printer that was
+    /// already printing when Moli started finds « before » there.
+    pub fn start_with_history(
+        hub: &Hub,
+        path: &Path,
+        config: Config,
+        cancel: CancellationToken,
+        history: Option<moli_history::History>,
+    ) -> Result<(Self, JoinHandle<()>), EnergyError> {
         config.check().map_err(EnergyError::Invalid)?;
         let tz =
             TimeZone::get(&config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;
@@ -329,9 +362,11 @@ impl Energy {
         let last = store.last_readings()?;
         let suspects = store.suspects()?;
         let prices = HousePrices::new(store.house_prices()?);
+        let shared = Shared::default();
         let recorder = Recorder::new(hub.clone(), config.clone(), last, Arc::clone(&store))
             .with_suspects(&suspects)
-            .with_prices(prices.clone());
+            .with_prices(prices.clone())
+            .with_shares(Arc::clone(&shared), history);
         let task = tokio::spawn(recorder.run(events, cancel));
         let energy = Self {
             inner: Arc::new(Inner {
@@ -340,6 +375,7 @@ impl Energy {
                 tz,
                 hub: hub.clone(),
                 prices,
+                shared,
             }),
         };
         Ok((energy, task))
@@ -420,12 +456,23 @@ impl Energy {
 
     fn meters(&self) -> Vec<MeterInfo> {
         let hub = &self.inner.hub;
-        self.inner
-            .config
+        let config = &self.inner.config;
+        let shared = self
+            .inner
+            .shared
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        config
             .meters
             .iter()
             .map(|m| {
-                let power = if m.estimate {
+                // A plug feeding two things: its power is theirs together,
+                // only the split says each one's.
+                let split = config.shares_a_plug(m);
+                let power = if split {
+                    shared.get(&m.id).copied()
+                } else if m.estimate {
                     device_of(&m.point)
                         .and_then(|d| current_estimate(hub, &d))
                         .map(|w| (w, now_ms()))
@@ -439,12 +486,14 @@ impl Energy {
                     name: m.name.clone(),
                     role: m.role,
                     point: m.point.clone(),
-                    power: m.power_point().map(str::to_owned),
+                    power: m.power_point().filter(|_| !split).map(str::to_owned),
                     power_w: power.map(|(w, _)| w),
                     power_ts: power.map(|(_, ts)| ts),
                     within: m.within.clone(),
                     feeds: m.feeds.clone(),
                     estimated: m.estimate,
+                    history: m.history,
+                    price: m.price,
                 }
             })
             .collect()
@@ -542,10 +591,20 @@ impl Energy {
             today: Period::of(config, &rows, today, tomorrow),
             yesterday: Period::of(config, &rows, yesterday, today),
             month_projection: report::projection(
-                &month_period,
-                pace_until(config, &rows, month, now),
+                &month_period.total,
+                month,
+                latest::reach(config, &rows, month, now, latest::Energy::Electricity),
                 month_end,
             ),
+            gas_projection: month_period.gas.as_ref().and_then(|gas| {
+                report::projection(
+                    gas,
+                    month,
+                    latest::reach(config, &rows, month, now, latest::Energy::Gas),
+                    month_end,
+                )
+            }),
+            last_days: latest::last_days(config, &rows, tz)?,
             month: month_period,
             last_month: Period::of(config, &rows, last_month, month),
             monthly_fee: config.monthly_fee,
@@ -572,6 +631,22 @@ impl Energy {
     }
 
     pub async fn report(&self, from: u64, to: u64, step: Step) -> Result<Report, EnergyError> {
+        self.report_with_precision(from, to, step, false).await
+    }
+
+    /// Recorded hourly amounts for analysis: retain precision until the final
+    /// sum, and retain an absent tariff per hour instead of folding it into a day.
+    pub async fn recorded_hours(&self, from: u64, to: u64) -> Result<Report, EnergyError> {
+        self.report_with_precision(from, to, Step::Hour, true).await
+    }
+
+    async fn report_with_precision(
+        &self,
+        from: u64,
+        to: u64,
+        step: Step,
+        exact: bool,
+    ) -> Result<Report, EnergyError> {
         if to <= from {
             return Err(EnergyError::Invalid("`to` must be after `from`".into()));
         }
@@ -585,8 +660,21 @@ impl Energy {
             currency: config.currency.clone(),
             timezone: config.timezone.clone(),
             meters: self.meters(),
-            buckets: report::buckets(&rows, from, to, step, &self.inner.tz)?,
+            buckets: if exact {
+                report::exact_buckets(&rows, from, to, step, &self.inner.tz)?
+            } else {
+                report::buckets(&rows, from, to, step, &self.inner.tz)?
+            },
         })
+    }
+}
+
+/// A `while` point saying « at work » (a printer's `printing`, a state).
+fn working(value: &Value) -> bool {
+    match value {
+        Value::Bool(b) => *b,
+        Value::Text(s) => matches!(s.to_lowercase().as_str(), "on" | "true" | "printing"),
+        other => other.as_f64().is_some_and(|v| v > 0.0),
     }
 }
 
@@ -760,24 +848,6 @@ fn price_rows(
     (priced, invalid)
 }
 
-/// How far the month's figures reach. Meters that report a day late have nothing
-/// yet for the last hours: counted as empty, they would make the pace too low.
-fn pace_until(config: &Config, rows: &[HourRow], month: u64, now: u64) -> u64 {
-    let mut main = config
-        .meters
-        .iter()
-        .filter(|m| matches!(m.role, Role::Grid | Role::Total))
-        .peekable();
-    if main.peek().is_none() || !main.clone().all(|m| m.history) {
-        return now;
-    }
-    rows.iter()
-        .filter(|r| r.hour >= month && main.clone().any(|m| m.id == r.meter))
-        .map(|r| r.hour + meter::HOUR_MS)
-        .max()
-        .unwrap_or(month)
-}
-
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, EnergyError> + Send + 'static,
 ) -> Result<T, EnergyError> {
@@ -885,8 +955,16 @@ struct Recorder {
     hub: Hub,
     config: Config,
     store: Arc<Store>,
-    /// Meter index by point id.
-    by_point: HashMap<String, usize>,
+    /// Meter indexes by point id (two when they share a plug).
+    by_point: HashMap<String, Vec<usize>>,
+    /// Plugs feeding two things, by the id of the meter that takes the
+    /// second thing's part (`share`).
+    splits: HashMap<String, share::Split>,
+    /// The `while` points of the shares: which share they start and stop.
+    starts: HashMap<String, String>,
+    shared: Shared,
+    /// Where « before » is found when Moli started after a job did.
+    past: Option<moli_history::History>,
     trackers: HashMap<String, Tracker>,
     /// kWh per unit of each meter's point, once its device is known (kW per
     /// unit for an integrated meter).
@@ -910,18 +988,31 @@ const HOLD_TICK: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl Recorder {
     fn new(hub: Hub, config: Config, last: HashMap<String, Reading>, store: Arc<Store>) -> Self {
-        let by_point = config
+        let mut by_point: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, m) in config
             .meters
             .iter()
             .enumerate()
             .filter(|(_, m)| !m.estimate)
-            .map(|(i, m)| (m.point.clone(), i))
-            .collect();
+        {
+            by_point.entry(m.point.clone()).or_default().push(i);
+        }
+        let sharing = config
+            .meters
+            .iter()
+            .filter_map(|m| m.share.as_ref().map(|s| (m.id.clone(), s.when.clone())));
+        let (splits, starts) = sharing
+            .map(|(id, when)| ((id.clone(), share::Split::default()), (when, id)))
+            .unzip();
         Self {
             hub,
             config,
             store,
             by_point,
+            splits,
+            starts,
+            shared: Shared::default(),
+            past: None,
             trackers: last
                 .into_iter()
                 .map(|(k, r)| (k, Tracker::new(r)))
@@ -947,6 +1038,14 @@ impl Recorder {
 
     fn with_prices(mut self, prices: HousePrices) -> Self {
         self.prices = prices;
+        self
+    }
+
+    /// Where the split of shared plugs is shown, and the history that
+    /// finds « before » when a job began before Moli.
+    fn with_shares(mut self, shared: Shared, past: Option<moli_history::History>) -> Self {
+        self.shared = shared;
+        self.past = past;
         self
     }
 
@@ -1026,8 +1125,10 @@ impl Recorder {
     /// once the tariff is first known).
     async fn read_present(&mut self) {
         let tariff = self.config.tariff.as_ref().map(|t| t.period.clone());
+        // Whether a shared plug's second thing works, before its readings.
         let points: Vec<String> = tariff
             .into_iter()
+            .chain(self.starts.keys().cloned())
             .chain(self.config.meters.iter().map(|m| m.point.clone()))
             .collect();
         for point in points {
@@ -1090,7 +1191,84 @@ impl Recorder {
             }
             return;
         }
+        if let Some(id) = self.starts.get(point).cloned() {
+            self.on_share_start(&id, value, ts).await;
+        }
         self.on_meter(point, value, ts).await;
+    }
+
+    /// A shared plug's second thing starts or stops: the plug's power so
+    /// far is filed as it was split, then split the new way.
+    async fn on_share_start(&mut self, id: &str, value: &Value, ts: u64) {
+        let on = working(value);
+        let Some(split) = self.splits.get_mut(id) else {
+            return;
+        };
+        if split.active() == on {
+            return;
+        }
+        split.set_active(on, ts);
+        let Some(meter) = self.config.meters.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let point = meter.point.clone();
+        // The history knows when the job really began; memory may not.
+        if on
+            && let Some(when) = meter.share.as_ref().map(|s| s.when.clone())
+            && let Some(base) = self.base_from_history(&when, &point, ts).await
+        {
+            tracing::info!(
+                meter = id,
+                base,
+                "shared plug: « before » found in the history"
+            );
+            if let Some(split) = self.splits.get_mut(id) {
+                split.resume(base);
+            }
+        }
+        if let Some(sample) = self.hub.state(&PointId::from(point.clone())) {
+            self.on_meter(&point, &sample.value, ts.max(sample.ts))
+                .await;
+        }
+    }
+
+    /// What the plug drew in the minutes before the job began (Moli was
+    /// not running then, or had just started): when `when` last turned on,
+    /// then the plug's average over the window before.
+    async fn base_from_history(&self, when: &str, plug: &str, now: u64) -> Option<f64> {
+        let history = self.past.as_ref()?;
+        let changes = history
+            .series(
+                when,
+                now.saturating_sub(48 * meter::HOUR_MS),
+                now + 1,
+                5_000,
+            )
+            .await
+            .ok()?;
+        let mut began = changes
+            .before
+            .as_ref()
+            .filter(|(_, v)| working(v))
+            .map(|(t, _)| *t);
+        for (t, v) in &changes.raw {
+            match (working(v), began) {
+                (true, None) => began = Some(*t),
+                (false, _) => began = None,
+                _ => {}
+            }
+        }
+        let began = began?;
+        let plug = history
+            .series(plug, began.saturating_sub(share::WINDOW_MS), began, 1_000)
+            .await
+            .ok()?;
+        let values: Vec<f64> = if plug.raw.is_empty() {
+            plug.before.iter().filter_map(|(_, v)| v.as_f64()).collect()
+        } else {
+            plug.raw.iter().filter_map(|(_, v)| v.as_f64()).collect()
+        };
+        share::median(values)
     }
 
     async fn read_meters(&mut self) {
@@ -1103,16 +1281,42 @@ impl Recorder {
     }
 
     async fn on_meter(&mut self, point: &str, value: &Value, ts: u64) {
-        let Some(&index) = self.by_point.get(point) else {
+        let Some(indexes) = self.by_point.get(point).cloned() else {
             return;
         };
-        if self.config.meters[index].history {
+        if let Some(&index) = indexes.iter().find(|&&i| self.config.meters[i].history) {
             self.on_history(index, value).await;
             return;
         }
         let Some(raw) = value.as_f64() else {
             return; // unavailable: nothing to count
         };
+        // A plug feeding two things: each meter its part, split once.
+        let sharer = indexes
+            .iter()
+            .find(|&&i| self.config.meters[i].share.is_some())
+            .map(|&i| self.config.meters[i].id.clone());
+        let parts = sharer.and_then(|id| {
+            let (first, second) = self.splits.get_mut(&id)?.reading(ts, raw);
+            if let Ok(mut live) = self.shared.lock() {
+                for m in indexes.iter().map(|&i| &self.config.meters[i]) {
+                    let w = if m.share.is_some() { second } else { first };
+                    live.insert(m.id.clone(), (w, ts));
+                }
+            }
+            Some((first, second))
+        });
+        for index in indexes {
+            let raw = match parts {
+                Some((_, second)) if self.config.meters[index].share.is_some() => second,
+                Some((first, _)) => first,
+                None => raw,
+            };
+            self.on_meter_reading(index, raw, ts).await;
+        }
+    }
+
+    async fn on_meter_reading(&mut self, index: usize, raw: f64, ts: u64) {
         let Some(factor) = self.factor(index) else {
             return;
         };
@@ -1354,6 +1558,8 @@ mod tests {
             within: None,
             feeds: Vec::new(),
             estimated: false,
+            history: false,
+            price: None,
         };
         let meters = [
             meter(Role::Solar, Some(3000.0)),
@@ -1412,6 +1618,8 @@ mod tests {
             within: None,
             feeds: Vec::new(),
             estimated: false,
+            history: false,
+            price: None,
         };
         // Two positive powers (integrated meters): 1.2 kW in, nothing out.
         let meters = [
@@ -1515,7 +1723,8 @@ mod tests {
     }
 
     #[test]
-    fn a_late_meter_paces_the_month_on_what_it_has_reported() {
+    fn a_late_meter_paces_the_month_on_the_hours_it_has_told() {
+        const E: latest::Energy = latest::Energy::Electricity;
         let row = |meter: &str, hour| HourRow {
             meter: meter.to_owned(),
             hour,
@@ -1534,18 +1743,21 @@ mod tests {
             row("linky", 130 * H),
             row("old", 90 * H),
         ];
-        assert_eq!(pace_until(&late, &rows, 100 * H, 150 * H), 131 * H);
+        assert_eq!(latest::reach(&late, &rows, 100 * H, 150 * H, E), 102 * H);
         // Nothing reported this month: no pace at all, not a pace of zero.
-        assert_eq!(pace_until(&late, &rows[2..], 100 * H, 150 * H), 100 * H);
+        assert_eq!(
+            latest::reach(&late, &rows[2..], 100 * H, 150 * H, E),
+            100 * H
+        );
         // A meter read live says the present.
         let live = config(format!(
             "{}{}",
             meter("linky", "grid", true),
             meter("em", "total", false)
         ));
-        assert_eq!(pace_until(&live, &rows, 100 * H, 150 * H), 150 * H);
+        assert_eq!(latest::reach(&live, &rows, 100 * H, 150 * H, E), 150 * H);
         assert_eq!(
-            pace_until(&config(String::new()), &rows, 100 * H, 150 * H),
+            latest::reach(&config(String::new()), &rows, 100 * H, 150 * H, E),
             150 * H
         );
     }

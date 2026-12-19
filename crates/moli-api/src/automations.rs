@@ -33,6 +33,7 @@ fn actor(headers: &HeaderMap, humans: &Sessions, caller: &Caller) -> Actor {
     let human = humans.is_human(headers, &caller.key);
     Actor {
         human,
+        admin: false,
         author: if human { Author::Human } else { Author::Agent },
     }
 }
@@ -51,7 +52,9 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn failure(e: &AutomationError) -> Response {
     let status = match e {
         AutomationError::Unknown => StatusCode::NOT_FOUND,
-        AutomationError::NeedsHuman | AutomationError::HumanOnly(_) => StatusCode::FORBIDDEN,
+        AutomationError::NeedsHuman
+        | AutomationError::HumanOnly(_)
+        | AutomationError::OpeningNeedsPerson => StatusCode::FORBIDDEN,
         AutomationError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
         AutomationError::Conflict => StatusCode::CONFLICT,
         AutomationError::CodeNeeded => StatusCode::UNAUTHORIZED,
@@ -297,6 +300,7 @@ pub(crate) async fn run(
     {
         by = Actor {
             human: true,
+            admin: false,
             author: Author::Human,
         };
     }
@@ -311,10 +315,15 @@ pub(crate) async fn run(
 /// that opens a lock, a garage door or a gate).
 fn household_may_run(hub: &Hub, graph: &Graph) -> bool {
     graph.nodes.iter().all(|node| match &node.step {
+        // A value read from another point, or built from `{{…}}`, is known
+        // only when the step runs: judged like a toggle (what may open is
+        // held, whichever way it goes).
         Step::Set { point, value } => hub
             .would_hold(
                 &PointId::from(point.as_str()),
-                Some(&moli_core::Value::from_json(value)),
+                moli_automation::known_value(point, value)
+                    .map(moli_core::Value::from_json)
+                    .as_ref(),
                 Origin::Household,
             )
             .is_none(),

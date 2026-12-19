@@ -81,6 +81,19 @@ impl Driver for FakePlug {
                         true,
                         Semantic::Control,
                     ),
+                    // A credential point: not readable nor writable through the
+                    // normal surfaces; only the redacted command path reaches it.
+                    PointSpec {
+                        key: "secret_code".into(),
+                        label: "secret_code".into(),
+                        kind: Kind::Text,
+                        access: Access {
+                            read: false,
+                            write: false,
+                        },
+                        unit: None,
+                        semantic: Semantic::Config,
+                    },
                 ],
             });
             ctx.set_state(&id, "state", Value::Bool(false));
@@ -149,6 +162,30 @@ async fn command_round_trip_updates_state_and_journal() {
     assert_eq!(journal[0].outcome, Outcome::Ok);
     assert_eq!(journal[0].origin, Origin::Api);
     assert!(matches!(journal[0].action, Action::Command { .. }));
+}
+
+/// A sign-in carries a one-time code and the account's identity: the
+/// journal keeps the order, never its value.
+#[tokio::test]
+async fn a_sign_in_is_journaled_without_its_value() {
+    let (hub, _cancel) = start(false).await;
+    let _ = hub
+        .command(
+            &point("sign_in"),
+            Value::Text("https://login.example/done?code=secret".into()),
+            Origin::Ui,
+            None,
+        )
+        .await;
+    let journal = hub.journal(10);
+    assert_eq!(journal.len(), 1);
+    assert!(matches!(
+        &journal[0].action,
+        Action::Command {
+            value: Value::Null,
+            ..
+        }
+    ));
 }
 
 /// The same value read again within five minutes tells nothing (#230):
@@ -396,6 +433,103 @@ async fn invalid_writes_are_refused_and_journaled() {
     let journal = hub.journal(10);
     assert_eq!(journal.len(), 3);
     assert!(journal.iter().all(|e| matches!(e.outcome, Outcome::Err(_))));
+}
+
+#[tokio::test]
+async fn redacted_command_reaches_driver_but_journal_keeps_null() {
+    let (hub, _cancel) = start(false).await;
+
+    // Normal writes to a read-only point are refused.
+    let refused = hub
+        .command(
+            &point("secret_code"),
+            Value::from("abc123"),
+            Origin::Ui,
+            Some("test".into()),
+        )
+        .await;
+    assert_eq!(refused, Err(CommandError::ReadOnly));
+
+    // The redacted path bypasses the access refusal and reaches the driver.
+    hub.command_redacted(
+        &point("secret_code"),
+        Value::from("abc123"),
+        Origin::Ui,
+        Some("test".into()),
+    )
+    .await
+    .unwrap();
+
+    // The driver got the real value (it stores it as a normal state update)…
+    assert_eq!(
+        hub.state(&point("secret_code")).unwrap().value,
+        Value::from("abc123")
+    );
+    // …but the redacted journal entry carries no trace of the value.
+    // (journal() is newest-first: entry 0 is the redacted command.)
+    let journal = hub.journal(10);
+    assert_eq!(journal.len(), 2);
+    let Action::Command { value, .. } = &journal[0].action else {
+        panic!("expected a command action in the redacted journal entry");
+    };
+    assert_eq!(
+        *value,
+        Value::Null,
+        "redacted value must not reach the journal"
+    );
+}
+
+#[tokio::test]
+async fn redacted_command_refuses_points_that_are_not_internal_credentials() {
+    let (hub, _cancel) = start(false).await;
+
+    // A live writable point (Binary, OnOff) is not a credential point: the
+    // redacted path refuses it exactly like the normal read-only check.
+    let live = hub
+        .command_redacted(
+            &point("state"),
+            Value::Bool(true),
+            Origin::Ui,
+            Some("test".into()),
+        )
+        .await;
+    assert_eq!(live, Err(CommandError::ReadOnly));
+
+    // Nor a read-only point of another kind (Numeric, Power): the accepted
+    // shape is exactly Text + Config + read:false + write:false.
+    let numeric = hub
+        .command_redacted(
+            &point("power"),
+            Value::Int(5),
+            Origin::Ui,
+            Some("test".into()),
+        )
+        .await;
+    assert_eq!(numeric, Err(CommandError::ReadOnly));
+
+    // The internal credential point keeps working: the redacted value
+    // reaches the driver, and the journal entry stays null.
+    hub.command_redacted(
+        &point("secret_code"),
+        Value::from("def456"),
+        Origin::Ui,
+        Some("test".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        hub.state(&point("secret_code")).unwrap().value,
+        Value::from("def456")
+    );
+    let journal = hub.journal(1);
+    let Action::Command { value, .. } = &journal[0].action else {
+        panic!("expected a command action in the redacted journal entry");
+    };
+    assert_eq!(
+        *value,
+        Value::Null,
+        "redacted value must not reach the journal"
+    );
 }
 
 #[tokio::test]
@@ -655,11 +789,14 @@ fn guarded_hub() -> HubOptions {
         guard: moli_runtime::guard::GuardPolicy {
             protected_rooms: vec!["Chambre".into()],
             protected_devices: vec![],
+            protected_points: Vec::new(),
             quiet_hours: None,
             protect_unassigned: false,
             dashboard: moli_runtime::guard::Dashboard::Trusted,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         },
         ..HubOptions::default()
     }
@@ -840,6 +977,50 @@ async fn stopping_a_machine_is_a_humans_call_in_any_room() {
         .unwrap();
 }
 
+/// A value the house protects (the outlet behind a computer) is a person's
+/// only, whatever the room, even for the dashboard without a code; the
+/// device's other values stay free.
+#[tokio::test]
+async fn a_protected_point_is_held_for_everyone_but_a_person() {
+    let (hub, _cancel) = start_with(HubOptions {
+        guard: moli_runtime::guard::GuardPolicy {
+            protected_points: vec!["fake:plug1/state".into()],
+            ..Default::default()
+        },
+        ..HubOptions::default()
+    })
+    .await;
+    let off = Value::Bool(false);
+    for origin in [
+        Origin::Household,
+        Origin::Api,
+        Origin::Mcp,
+        Origin::Cli,
+        Origin::Assistant,
+    ] {
+        assert!(
+            hub.would_hold(&point("state"), Some(&off), origin)
+                .is_some(),
+            "{origin:?}"
+        );
+        assert!(
+            hub.would_hold(&point("power"), Some(&off), origin)
+                .is_none(),
+            "{origin:?}"
+        );
+    }
+    assert!(
+        hub.would_hold(&point("state"), Some(&off), Origin::Ui)
+            .is_none()
+    );
+    // Held, not sent: the plug keeps its state.
+    let before = hub.state(&point("state")).map(|s| s.value);
+    let _ = hub
+        .command(&point("state"), Value::Bool(true), Origin::Assistant, None)
+        .await;
+    assert_eq!(hub.state(&point("state")).map(|s| s.value), before);
+}
+
 #[tokio::test]
 async fn unguarded_rooms_are_free() {
     let (hub, _cancel) = start_with(guarded_hub()).await;
@@ -975,6 +1156,141 @@ impl Driver for FakeGroup {
     }
 }
 
+/// A Zigbee2MQTT-like group (no room of its own) of a lamp in « Couloir »
+/// and a lamp put in no room; and one of the corridor lamp alone.
+struct MixedGroup;
+
+impl Driver for MixedGroup {
+    fn kind(&self) -> &'static str {
+        "fake"
+    }
+
+    fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let hall = ctx.device_id("hall");
+            let loose = ctx.device_id("loose");
+            for (id, room, members) in [
+                (hall.clone(), Some("Couloir"), Vec::new()),
+                (loose.clone(), None, Vec::new()),
+                (
+                    ctx.device_id("group"),
+                    None,
+                    vec![hall.clone(), loose.clone()],
+                ),
+                (ctx.device_id("corridor"), None, vec![hall.clone()]),
+            ] {
+                ctx.upsert_device(Device {
+                    id: id.clone(),
+                    instance: ctx.instance().clone(),
+                    native_name: id.to_string().into(),
+                    manufacturer: None,
+                    model: None,
+                    description: None,
+                    native_room: room.map(Into::into),
+                    members,
+                    points: vec![spec("state", Kind::Binary, true, Semantic::OnOff)],
+                });
+                ctx.set_state(&id, "state", Value::Bool(false));
+            }
+            ctx.ready();
+            while let Some(cmd) = ctx.next_command().await {
+                ctx.set_state(&cmd.device.id, &cmd.key, cmd.value.clone());
+                cmd.reply(Ok(()));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A group reaching a lamp in no room is held as that lamp is
+/// (`protect_unassigned`), whatever the rooms of its other members (#413).
+#[tokio::test]
+async fn a_group_with_a_member_in_no_room_is_held_as_that_member() {
+    for protect in [true, false] {
+        let mut opts = guarded_hub();
+        opts.guard.protect_unassigned = protect;
+        let hub = Hub::new(opts).unwrap();
+        let cancel = CancellationToken::new();
+        spawn_driver(
+            &hub,
+            InstanceId::from("fake"),
+            Arc::new(MixedGroup),
+            cancel.clone(),
+        );
+        wait_running(&hub).await;
+        let held = |point: &str| {
+            hub.would_hold(
+                &PointId::from(point.to_owned()),
+                Some(&Value::Bool(true)),
+                Origin::Mcp,
+            )
+        };
+        assert_eq!(
+            hub.rooms_of(&"fake:group".into()),
+            vec!["Couloir".to_owned()]
+        );
+        assert!(hub.unassigned_member(&"fake:group".into()));
+        assert!(!hub.unassigned_member(&"fake:corridor".into()));
+        assert!(!hub.unassigned_member(&"fake:hall".into()), "no members");
+        assert_eq!(held("fake:hall/state"), None);
+        assert_eq!(held("fake:corridor/state"), None);
+        assert_eq!(held("fake:loose/state").is_some(), protect);
+        assert_eq!(
+            held("fake:group/state").is_some(),
+            protect,
+            "protect: {protect}"
+        );
+        assert_eq!(hub.protected_room(&"fake:group".into()).is_some(), protect);
+        // A person is obeyed.
+        assert_eq!(
+            hub.would_hold(
+                &PointId::from("fake:group/state".to_owned()),
+                Some(&Value::Bool(true)),
+                Origin::Ui
+            ),
+            None
+        );
+        cancel.cancel();
+    }
+}
+
+/// The code asked each time for a lamp's point is asked for the same point
+/// of a group that reaches it (#413).
+#[tokio::test]
+async fn the_code_each_time_of_a_member_holds_its_groups_too() {
+    let mut opts = guarded_hub();
+    opts.guard.code_each_time = vec![moli_runtime::guard::CodeEachTime {
+        point: "fake:hall/state".into(),
+        values: vec!["true".into()],
+    }];
+    let hub = Hub::new(opts).unwrap();
+    let cancel = CancellationToken::new();
+    spawn_driver(
+        &hub,
+        InstanceId::from("fake"),
+        Arc::new(MixedGroup),
+        cancel.clone(),
+    );
+    wait_running(&hub).await;
+    for device in ["fake:hall", "fake:corridor", "fake:group"] {
+        let point = PointId::from(format!("{device}/state"));
+        assert!(hub.wants_code(&point, Some(&Value::Bool(true))), "{device}");
+        assert!(
+            !hub.wants_code(&point, Some(&Value::Bool(false))),
+            "{device}"
+        );
+        assert!(hub.wants_code(&point, None), "{device}: a toggle");
+        assert!(
+            hub.would_hold(&point, Some(&Value::Bool(true)), Origin::Ui)
+                .is_some(),
+            "{device}"
+        );
+    }
+    let loose = PointId::from("fake:loose/state".to_owned());
+    assert!(!hub.wants_code(&loose, Some(&Value::Bool(true))));
+    cancel.cancel();
+}
+
 #[tokio::test]
 async fn unassigned_devices_are_protected_for_images_when_asked() {
     let plug = moli_core::DeviceId::from("fake:plug1");
@@ -997,11 +1313,14 @@ async fn groups_are_guarded_by_their_members_rooms_and_lost_rooms_are_reported()
             // Typed without the accent, plus a room no device is in.
             protected_rooms: vec!["chambre a  coucher".into(), "Bureau".into()],
             protected_devices: vec![],
+            protected_points: Vec::new(),
             quiet_hours: None,
             protect_unassigned: false,
             dashboard: moli_runtime::guard::Dashboard::Trusted,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         },
         ..HubOptions::default()
     })
@@ -1552,6 +1871,7 @@ fn quiet_all_day() -> HubOptions {
         guard: moli_runtime::guard::GuardPolicy {
             protected_rooms: vec![],
             protected_devices: vec![],
+            protected_points: Vec::new(),
             quiet_hours: Some(
                 moli_runtime::guard::QuietHours::parse("00:00", "00:00", "Europe/Paris", vec![])
                     .unwrap(),
@@ -1560,6 +1880,8 @@ fn quiet_all_day() -> HubOptions {
             dashboard: moli_runtime::guard::Dashboard::Trusted,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         },
         ..HubOptions::default()
     }
@@ -2424,4 +2746,18 @@ async fn a_copied_value_keeps_the_time_it_was_read_at() {
     assert_eq!(copied_events, 2);
     assert_eq!(own_events, 1);
     cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_mirror_commands_the_devices_it_is_told_to() {
+    let (hub, _cancel) = start_with(HubOptions {
+        mirror: true,
+        mirror_except: vec!["fake:plug1".into()],
+        ..HubOptions::default()
+    })
+    .await;
+    hub.command(&point("state"), Value::Bool(true), Origin::Ui, None)
+        .await
+        .unwrap();
+    assert_eq!(hub.state(&point("state")).unwrap().value, Value::Bool(true));
 }

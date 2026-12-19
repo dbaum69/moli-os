@@ -2,6 +2,11 @@
 export const pointOf = (device, key) => device?.points?.find((point) => point.key === key) ?? null;
 export const canWrite = (device, key) => device?.online !== false && pointOf(device, key)?.access?.write === true;
 
+/** Moli's heat source (`[[heating_source]]`, `chauffage:<id>`): the relay of a
+ *  boiler or a heat pump it starts while the rooms ask for heat. Recognised by
+ *  its points, its model being translated. Its `on` is read-only: never a plug. */
+export const isHeatSource = (device) => ['demand', 'demanding', 'runtime_today', 'starts_today'].every((key) => pointOf(device, key));
+
 /** Controls may opt into their legacy limits, but never replace invalid metadata. */
 export function numericRange(device, key, defaultStep = 0.5, fallback = null) {
   const kind = pointOf(device, key)?.kind;
@@ -110,17 +115,35 @@ export function powerPoint(device, writable = true) {
   return point?.key ?? null;
 }
 
+/** The device's phase-1 voltage point, when it declares one (the Linky-TIC
+ *  driver's `voltage_1`, a teleinfo profile's `tension`). Reading the value
+ *  must go through the found key: profile point names differ per driver. */
+export const voltagePoint = (device) => device?.points?.find((point) => point.semantic === 'voltage') ?? null;
+
 /** A Zigbee thermostatic valve (SONOFF TRVZB, TRV-ZBT) states its setpoint the
  *  ZCL way, never as an air conditioner's `target_temperature`. Recognised by
  *  what it exposes, nothing is declared. Zigbee2MQTT thermostats only: a valve
  *  on another protocol may name its points differently (a Z-Wave Danfoss has
  *  `temperature` and a setpoint but no `system_mode`) and is not matched. */
-export const isValve = (device) => !!pointOf(device, 'occupied_heating_setpoint') && !!pointOf(device, 'system_mode');
+export const isValve = (device) => !!pointOf(device, 'occupied_heating_setpoint') && !!pointOf(device, 'system_mode')
+  // A Zigbee air-conditioner remote (Nodon IRB-4-1-00) states both setpoints: it cools, a valve does not.
+  && !pointOf(device, 'occupied_cooling_setpoint');
 
-/** The points a climate device is read and ordered through. */
-export const climateKeys = (device) => isValve(device)
-  ? { temperature: 'local_temperature', target: 'occupied_heating_setpoint', mode: 'system_mode' }
-  : { temperature: 'temperature', target: 'target_temperature', mode: 'mode' };
+/** A Zigbee air-conditioner remote (Nodon IRB-4-1-00): both ZCL setpoints and a
+ *  system mode. It is a climate device, not a valve: it has no `target_temperature`. */
+export const isZigbeeClimate = (device) => !!pointOf(device, 'occupied_cooling_setpoint') && !!pointOf(device, 'system_mode');
+
+/** The points a climate device is read and ordered through. `mode` is its
+ *  current mode, when known: a Zigbee remote sets the cooling setpoint when it
+ *  cools and the heating one when it heats (cooling otherwise). */
+export const climateKeys = (device, mode = null) => {
+  if (isValve(device)) return { temperature: 'local_temperature', target: 'occupied_heating_setpoint', mode: 'system_mode' };
+  if (isZigbeeClimate(device)) {
+    const heating = mode === 'heat' && pointOf(device, 'occupied_heating_setpoint');
+    return { temperature: 'local_temperature', target: heating ? 'occupied_heating_setpoint' : 'occupied_cooling_setpoint', mode: 'system_mode' };
+  }
+  return { temperature: 'temperature', target: 'target_temperature', mode: 'mode' };
+};
 
 const BRIDGE_KINDS = new Map([
   ['Airzone system', 'climate'],

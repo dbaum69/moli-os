@@ -18,9 +18,10 @@ Mesures sur une installation réelle, à côté de son Home Assistant (détail d
 | Échelle | 77 appareils (22 pilotes) | 171 appareils (1 591 entités) |
 
 Ce qui marche aujourd'hui :
-- 24 intégrations : Zigbee (Zigbee2MQTT), Hue, Tuya (local et cloud), Reolink, Sonos (et ses
-  annonces vocales), télé Philips, Frigate, Bambu (et son AMS), Klipper, Tapo, LIFX, box UPnP,
+- 25 intégrations : Zigbee (Zigbee2MQTT), Hue, Tuya (local et cloud), Reolink, Sonos (et ses
+  annonces vocales), télé Philips, Frigate, Bambu (et son AMS), Klipper, Tapo, LIFX, WLED, box UPnP,
   imprimante IPP, l'hôte et les ordinateurs, la présence par Wi-Fi, les aides de la maison,
+  la **voiture Tesla** (son API officielle),
   **Telegram** (votre bot, sans relais), les **téléphones** (appli Moli), et des profils
   déclaratifs (Daikin, Meross, Open-Meteo, Tempo, iopool) ;
 - la garde (pièces protégées, heures calmes), l'historique et l'énergie ;
@@ -30,7 +31,8 @@ Ce qui marche aujourd'hui :
   maison, voix, **téléphone** et Telegram ;
 - l'**appli mobile « Moli »** (iOS, TestFlight) : le dashboard dans l'appli, et le téléphone
   devient un capteur de la maison (à la maison ou non, batterie, Wi-Fi, position) et reçoit
-  les notifications.
+  les notifications ; elle peut retenir deux adresses, celle qui marche partout et celle du
+  Wi-Fi de la maison, utilisée sur ce Wi-Fi seulement (`mobile/src/address.ts`).
 
 Sur le réseau local, Moli OS répond sur `http://<hôte>:8790`. Depuis l'extérieur, il peut
 passer par un tunnel Cloudflare protégé par Cloudflare Access (par exemple
@@ -45,6 +47,7 @@ téléphones passent sans Access, avec leur propre jeton.
 | comprendre comment c'est construit, et les décisions prises | [ARCHITECTURE.md](ARCHITECTURE.md), puis la carte vivante `#/systeme` du dashboard |
 | la sécurité : ce qu'on protège, contre qui, les règles et leurs preuves | [SECURITY-MODEL.md](SECURITY-MODEL.md) |
 | l'appli mobile (`mobile/`) | [components/api.md](components/api.md) |
+| les compagnons Android TV et autoradio | [Moli TV](../companions/tv/README.md), [Moli Auto](../companions/auto/README.md) |
 | connaître la règle de performance et les mesures | [PERFORMANCE.md](PERFORMANCE.md) |
 | compiler, déployer, opérer, gérer les secrets | [components/exploitation.md](components/exploitation.md) |
 

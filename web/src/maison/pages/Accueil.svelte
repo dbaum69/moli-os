@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
-  import { home, hub, value, device, isOn, clock, num, relative, lastSeen, roomList, lampsOf, nameOf, doorOpen, leak, lowBattery, deviceKind, hidden, alarmDevices, act, pending, roomOf, protectedRoom } from '../lib/home.svelte.js';
+  import AppVersion from '../ui/AppVersion.svelte';
+  import { home, hub, value, device, hidden, isOn, clock, num, relative, lastSeen, roomList, lampsOf, nameOf, doorOpen, dangers, lowBattery, deviceKind, alarmDevices, act, pending, roomOf, protectedRoom } from '../lib/home.svelte.js';
   import { isPrinter, phase } from '../lib/printers.js';
   import { heatsOnly } from '../lib/radiator.js';
   import { t, locale } from '../../lib/i18n.svelte.js';
@@ -9,25 +10,46 @@
   import ClimateCard from '../ui/ClimateCard.svelte';
   import ValveCard from '../ui/ValveCard.svelte';
   import VacuumCard from '../ui/VacuumCard.svelte';
+  import WarmthCard from '../ui/WarmthCard.svelte';
   import EnergyCard from '../ui/EnergyCard.svelte';
-  import EnergyFlow from '../ui/EnergyFlow.svelte';
-  import HistoryChart from '../ui/HistoryChart.svelte';
   import CameraTile from '../ui/CameraTile.svelte';
   import LiveVideo from '../ui/LiveVideo.svelte';
+  import HistoryChart from '../ui/HistoryChart.svelte';
   import AmbiancePicker from '../ui/AmbiancePicker.svelte';
   import ScenePicker from '../ui/ScenePicker.svelte';
   import Routines from '../ui/Routines.svelte';
   import SkyHero from '../ui/SkyHero.svelte';
+  import { accueil, ordered, move, setHidden, toggleLight, reset, customised, houseBlocks } from '../lib/accueil.svelte.js';
   import { readOutside } from '../lib/outside.js';
+  import { pageShown as pageOn } from '../lib/bricks.js';
+  import FirstSteps from '../ui/FirstSteps.svelte';
   import AlarmCard from '../ui/AlarmCard.svelte';
+  import { listedApps, appName as tvAppName, nowPlaying, remotePlace } from '../lib/tv.js';
+  import { customCard } from '../lib/home-cards.js';
+  import { accueilCard, cardShown } from '../lib/accueil-cards.js';
+  import CustomCard from '../ui/CustomCard.svelte';
+  import { calendarPresent, reminder, reminderText } from '../lib/calendars.js';
 
   const cfg = $derived(home.config ?? {});
-  const alarms = $derived(alarmDevices());
   const out = $derived(cfg.outdoor ?? {});
+  const alarms = $derived(alarmDevices());
   // A robot goes through every room: it belongs to none.
   const robots = $derived(Object.values(hub.devices).filter((d) => deviceKind(d) === 'vacuum' && !hidden(d.id)));
+  // The house's own cards (home.json `cards`).
+  const cards = $derived(Array.isArray(cfg.cards) ? cfg.cards : []);
 
-  const lights = $derived(cfg.favorites?.lights ?? []);
+  // The big buttons: this screen's choice, or the house's favourites.
+  const houseLights = $derived(cfg.favorites?.lights ?? []);
+  const lights = $derived(
+    accueil.lights ? accueil.lights.filter((id) => device(id)).map((id) => houseLights.find((l) => l.id === id) ?? { id }) : houseLights,
+  );
+  /** Every light and plug of the house, room by room: what can get a button. */
+  const choices = $derived(
+    roomList()
+      .map((r) => ({ name: r.name, items: [r.group, ...r.lights, ...r.plugs].filter(Boolean) }))
+      .filter((r) => r.items.length),
+  );
+  const chosen = $derived(lights.map((l) => l.id));
   const litCount = $derived(lights.filter((l) => [l.id, ...(l.also ?? [])].some((i) => isOn(i))).length);
 
   // Ambiances, room by room (the last room chosen is remembered here).
@@ -75,7 +97,16 @@
       })
       .filter((s) => s.id && s.key && device(s.id)),
   );
+  // A shortcut with a `value` writes that value (a scene, a mode) and is
+  // lit while the point holds it; without, it switches the point on or off.
+  function shortcutOn(s) {
+    return s.value === undefined ? isOn(s.id, s.key) : value(s.id, s.key) === s.value;
+  }
   function toggleShortcut(s) {
+    if (s.value !== undefined) {
+      act(s.point, s.value, t('maison.accueil.raccourci_lancer', { name: s.name }));
+      return;
+    }
     const on = isOn(s.id, s.key);
     act(s.point, !on, t(on ? 'maison.accueil.raccourci_eteindre' : 'maison.accueil.raccourci_allumer', { name: s.name }));
   }
@@ -91,13 +122,9 @@
 
   // What deserves a word right now. Silence when all is well.
   const notices = $derived.by(() => {
-    const list = [];
     // Smoke and water from any sensor that knows it, not only the listed ones.
+    const list = dangers();
     const all = Object.values(hub.devices);
-    for (const d of all) {
-      if (value(d.id, 'smoke') === true) list.push({ tone: 'alert', icon: 'fire', text: t('maison.accueil.fumee', { name: nameOf(d.id) }), href: '#/pieces' });
-      if (leak(d.id)) list.push({ tone: 'alert', icon: 'water', text: t('maison.accueil.fuite', { name: nameOf(d.id) }), href: '#/pieces' });
-    }
     if (hub.approvals?.length) list.push({ tone: 'cool', icon: 'lock', text: t('maison.accueil.demandes', { count: hub.approvals.length }), href: hub.session.atelier !== false ? '#/atelier' : undefined });
     for (const door of cfg.doors ?? []) {
       const d = device(door.id);
@@ -128,8 +155,9 @@
       const bill = value('energie:maison', 'bill_projection');
       list.push({ tone: 'warm', icon: 'bolt', text: t('maison.accueil.facture', { bill: num(bill) }), href: '#/energie' });
     }
-    // A dead battery takes its sensor offline: count it all the same.
-    const flat = all.filter((d) => lowBattery(d.id));
+    // A dead battery takes its sensor offline: count it all the same. Not
+    // a device the house has put away (lost, replaced): nobody will change it.
+    const flat = all.filter((d) => !hidden(d.id) && lowBattery(d.id));
     if (flat.length) {
       const text =
         flat.length <= 3
@@ -145,6 +173,21 @@
   const speaker = $derived(cfg.salon?.speaker);
   const tvOn = $derived(value(tv, 'power') === true);
   const playing = $derived(value(speaker, 'playing') === true);
+  // What the TV shows (Cast, or the app on screen), as on the Salon page.
+  const tvShows = $derived(
+    nowPlaying({
+      on: tvOn,
+      title: value(tv, 'media_title'),
+      castApp: value(tv, 'media_app'),
+      app: tvAppName(value(tv, 'app'), listedApps(value(tv, 'apps')), t),
+      paused: value(tv, 'media_state') === 'paused',
+    }),
+  );
+  // More than one TV: the card says which one it drives (the Salon page's).
+  const tvs = $derived(Object.values(hub.devices).filter((d) => deviceKind(d) === 'tv' && !hidden(d.id)).map((d) => d.id));
+  const tvPlace = $derived(remotePlace(tvs, tv, roomOf(device(tv)), device(tv)?.label?.name || device(tv)?.native_name));
+  const tvImage = $derived(tvOn ? value(tv, 'media_image') : null);
+  let tvImageFailed = $state(null);
   const aqi = $derived(value(out.air, 'aqi'));
   const aqiWord = $derived(
     aqi == null
@@ -160,6 +203,37 @@
               : t('maison.air.mauvais'),
   );
   const bell = $derived((cfg.favorites?.cameras ?? [])[0]);
+
+  // The blocks this house has, in this screen's order. On a wide screen the
+  // large ones fill a main column and the others a side one (each packed
+  // from the top); below, one flow where small blocks sit side by side.
+  // The house's order: home.json `home` when it has one (lib/home-cards.js),
+  // else every block.
+  // What each card needs to be shown is declared in the registry
+  // (lib/accueil-cards.js); a house's own card, when it is in `cards`.
+  const shownWith = $derived({ cfg, out, mood, robots, bell, pageOn: (name) => pageOn(name, home.present, home.config) });
+  const available = $derived(
+    houseBlocks(cfg.home, cards.map((c) => c.id)).filter((id) =>
+      id.startsWith('custom:') ? !!customCard(id, cards) : cardShown(id, shownWith),
+    ),
+  );
+  let editing = $state(false);
+  const blocks = $derived(ordered(available));
+  const away = $derived(ordered(available, { all: true }).filter((b) => accueil.hidden.includes(b.id)));
+  let wide = $state(false);
+  onMount(() => {
+    const mq = window.matchMedia('(min-width: 1181px)');
+    wide = mq.matches;
+    const change = () => (wide = mq.matches);
+    mq.addEventListener('change', change);
+    return () => mq.removeEventListener('change', change);
+  });
+  // Two columns only when each has something: a house whose Accueil lists
+  // no large block (no lights, no climate) would leave the main one empty.
+  // It gets one flow instead, three abreast on a wide screen.
+  const split = $derived(wide && blocks.some((b) => b.wide) && blocks.some((b) => !b.wide));
+  const columns = $derived(split ? [blocks.filter((b) => b.wide), blocks.filter((b) => !b.wide)] : [blocks]);
+
   // The door plays live (WebRTC, straight from the camera) where this
   // browser reaches it: at home, or away too where the house opened its
   // cameras' WebRTC port (home.json `live_outside`); never for a protected
@@ -206,9 +280,26 @@
       pageShown &&
       !idle &&
       !!hub.devices[bell.id]?.live &&
-      !protectedRoom(roomOf(hub.devices[bell.id]) ?? '') &&
+      (hub.session?.human === true || !protectedRoom(roomOf(hub.devices[bell.id]) ?? '')) &&
       noLive !== bell.id,
   );
+
+  // The next holiday or quiet day (#375), from the calendars: read on
+  // arrival, then every hour (a guest does not read them: no line).
+  let ahead = $state(null);
+  const withCalendar = $derived(calendarPresent(hub.drivers));
+  $effect(() => {
+    if (!withCalendar) return;
+    const load = () =>
+      fetch('/api/calendars')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => (ahead = data))
+        .catch(() => {});
+    load();
+    const timer = setInterval(load, 3_600_000);
+    return () => clearInterval(timer);
+  });
+  const coming = $derived(withCalendar ? reminder(ahead, cfg.reminders) : null);
 
   // The last real passage at the door (the history knows; the live value
   // is refreshed every few seconds whatever happens).
@@ -221,15 +312,19 @@
   $effect(() => {
     if (bell) lastSeen(bell.id).then((ts) => (passage = ts));
   });
+
+  /** A block's name in the editor (a house's own card: its title). */
+  function blockName(id) {
+    const own = customCard(id, cards);
+    return own ? own.title || own.id : t(`maison.accueil.bloc.${id}`);
+  }
 </script>
 
 <div class="accueil">
-  <SkyHero />
-
   {#if shortcuts.length}
     <div class="shortcuts" role="group" aria-label={t('maison.accueil.raccourcis')}>
       {#each shortcuts as s (s.point)}
-        {@const on = isOn(s.id, s.key)}
+        {@const on = shortcutOn(s)}
         <button
           class:on
           aria-pressed={on}
@@ -264,92 +359,172 @@
     {:else}
       <span class="chip good"><Icon name="leaf" size={16} />{t('maison.accueil.calme')}</span>
     {/each}
+    {#if coming}
+      <span class="chip reminder"><Icon name="calendar" size={16} />{reminderText(coming, t, locale())}</span>
+    {/if}
   </section>
+
+  <FirstSteps />
 
   {#each alarms as a (a.id)}
     <AlarmCard id={a.id} />
   {/each}
 
-  <div class="grid">
+  <div class="grid" class:wide={split} class:three={wide && !split} class:editing>
+    {#each columns as col, c (c)}
+      <div class="col" class:main={split && c === 0} class:aside={split && c === 1}>
+        {#each col as b (b.id)}
+          <div class="block" class:tiny={b.tiny} class:full={b.wide}>
+            {#if editing}
+              <div class="edit-bar">
+                <span class="edit-name">{blockName(b.id)}</span>
+                <button onclick={() => move(b.id, -1, available)} disabled={blocks[0]?.id === b.id} aria-label={t('maison.accueil.perso.monter')}><Icon name="chevron-up" size={18} /></button>
+                <button onclick={() => move(b.id, 1, available)} disabled={blocks.at(-1)?.id === b.id} aria-label={t('maison.accueil.perso.descendre')}><Icon name="chevron-down" size={18} /></button>
+                <button onclick={() => setHidden(b.id, true)} aria-label={t('maison.accueil.perso.masquer')}><Icon name="eye-off" size={18} /></button>
+              </div>
+            {/if}
+            {@render block(b.id)}
+          </div>
+        {/each}
+      </div>
+    {/each}
+  </div>
+
+  {#if editing}
+    <section class="card perso">
+      {#if away.length}
+        <p class="perso-title">{t('maison.accueil.perso.masques')}</p>
+        <div class="away">
+          {#each away as b (b.id)}
+            <button onclick={() => setHidden(b.id, false)}><Icon name="plus" size={16} />{blockName(b.id)}</button>
+          {/each}
+        </div>
+      {/if}
+      <div class="perso-end">
+        {#if customised()}<button class="ghost" onclick={reset}>{t('maison.accueil.perso.defaut')}</button>{/if}
+        <button class="done" onclick={() => (editing = false)}>{t('maison.accueil.perso.termine')}</button>
+      </div>
+    </section>
+  {:else}
+    <button class="customise" onclick={() => (editing = true)}><Icon name="tune" size={16} />{t('maison.accueil.perso.ouvrir')}</button>
+  {/if}
+  <!-- In the Moli app: its version, and Play's update when one waits. -->
+  <AppVersion />
+</div>
+
+{#snippet block(id)}
+  {@const Drawn = accueilCard(id)?.component}
+  {#if Drawn}
+    <Drawn />
+  {:else if id === 'weather'}
+    <SkyHero />
+  {:else if id === 'lights'}
     <section class="card lights">
       <div class="card-head">
         <h2><Icon name="light" size={18} />{t('maison.accueil.lumieres')} <span class="count">{litCount ? t('maison.accueil.allumees', { count: litCount }) : t('maison.accueil.tout_eteint')}</span></h2>
         <a class="more" href="#/pieces" aria-label={t('maison.accueil.toutes_pieces')}><Icon name="arrow-top-right" size={18} /></a>
       </div>
-      <div class="tiles">
-        {#each lights as l (l.id)}
-          <LightTile id={l.id} name={l.name} icon={l.icon} also={l.also ?? []} />
-        {/each}
-      </div>
-      <ScenePicker />
-      {#if mood}
-        <div class="moods">
-          <div class="moods-head">
-            <span class="moods-title"><Icon name="palette" size={16} />{t('maison.accueil.ambiance')}</span>
-            <div class="rooms" role="group" aria-label={t('maison.accueil.piece')}>
-              {#each moodRooms as r (r.name)}
-                <button class:on={r.name === mood.name} onclick={() => pickRoom(r.name)} aria-pressed={r.name === mood.name}>{r.name}</button>
-              {/each}
+      {#if editing}
+        <p class="pick-hint">{t('maison.accueil.perso.boutons')}</p>
+        <div class="pick">
+          {#each choices as r (r.name)}
+            <div class="pick-room">
+              <small>{r.name}</small>
+              <div class="pick-items">
+                {#each r.items as d (d.id)}
+                  <button class:on={chosen.includes(d.id)} aria-pressed={chosen.includes(d.id)} onclick={() => toggleLight(d.id, chosen)}>{nameOf(d.id)}</button>
+                {/each}
+              </div>
             </div>
-          </div>
-          <AmbiancePicker lights={mood.lamps} label={mood.name} />
+          {/each}
+        </div>
+      {:else}
+        <div class="tiles">
+          {#each lights as l (l.id)}
+            <LightTile id={l.id} name={l.name} icon={l.icon} also={l.also ?? []} dimmer />
+          {/each}
         </div>
       {/if}
     </section>
-
-    <div class="side">
-      <EnergyCard />
-      <EnergyFlow home />
-      {#each cfg.charts ?? [] as c, i (i)}
-        <HistoryChart title={c.title} minutes={c.minutes ?? 60} points={c.points ?? []} />
-      {/each}
-      <Routines />
-    </div>
-
-    {#if (cfg.favorites?.climate ?? []).length}
-      <section class="card climate">
-        <div class="card-head"><h2><Icon name="air-conditioner" size={18} />{t('maison.accueil.clim')}</h2></div>
-        <div class="clims">
-          {#each cfg.favorites?.climate ?? [] as c (c.id)}
-            {#if heatsOnly(device(c.id))}<ValveCard id={c.id} name={c.name} />{:else}<ClimateCard id={c.id} name={c.name} />{/if}
-          {/each}
+  {:else if id === 'scenes'}
+    <section class="card"><ScenePicker plain /></section>
+  {:else if id === 'mood'}
+    <section class="card">
+      <div class="moods">
+        <div class="moods-head">
+          <span class="moods-title"><Icon name="palette" size={16} />{t('maison.accueil.ambiance')}</span>
+          <div class="rooms" role="group" aria-label={t('maison.accueil.piece')}>
+            {#each moodRooms as r (r.name)}
+              <button class:on={r.name === mood.name} onclick={() => pickRoom(r.name)} aria-pressed={r.name === mood.name}>{r.name}</button>
+            {/each}
+          </div>
         </div>
-      </section>
-    {/if}
-
-    {#each robots as robot (robot.id)}
-      <div class="robot-slot"><VacuumCard id={robot.id} /></div>
+        <AmbiancePicker lights={mood.lamps} label={mood.name} />
+      </div>
+    </section>
+  {:else if id === 'energy'}
+    <EnergyCard />
+  {:else if id === 'routines'}
+    <Routines />
+  {:else if id === 'charts'}
+    {#each cfg.charts ?? [] as c, i (i)}
+      <HistoryChart title={c.title} minutes={c.minutes ?? 60} points={c.points ?? []} />
     {/each}
-
-    {#if bell}
-      <section class="card doorbell">
-        <div class="card-head">
-          <h2><Icon name="bell" size={18} />{t('maison.accueil.devant_porte')}</h2>
-          <a class="more" href="#/cameras" aria-label={t('maison.accueil.toutes_cameras')}><Icon name="arrow-top-right" size={18} /></a>
-        </div>
-        {#if liveShown}
-          <div class="cam-live"><LiveVideo id={bell.id} onfail={() => (noLive = bell.id)} /></div>
-        {:else}
-          <CameraTile id={bell.id} name={bell.name} refresh={15} />
-        {/if}
-        <p class="muted small">{passage ? t('maison.accueil.dernier_passage', { when: relative(passage, home.now) }) : t('maison.accueil.personne')}</p>
-      </section>
-    {/if}
-
+  {:else if id === 'robot'}
+    {#each robots as robot (robot.id)}
+      <VacuumCard id={robot.id} />
+    {/each}
+  {:else if customCard(id, cards)}
+    <CustomCard card={customCard(id, cards)} />
+  {:else if id === 'warmth'}
+    <section class="card warmth">
+      <div class="card-head"><h2><Icon name="thermometer" size={18} />{t('maison.chaleur.titre')}</h2></div>
+      <WarmthCard point={cfg.favorites.warmth} />
+    </section>
+  {:else if id === 'climate'}
+    <section class="card climate">
+      <div class="card-head"><h2><Icon name="air-conditioner" size={18} />{t('maison.accueil.clim')}</h2></div>
+      <div class="clims">
+        {#each cfg.favorites?.climate ?? [] as c (c.id)}
+          {#if heatsOnly(device(c.id))}<ValveCard id={c.id} name={c.name} />{:else}<ClimateCard id={c.id} name={c.name} />{/if}
+        {/each}
+      </div>
+    </section>
+  {:else if id === 'doorbell'}
+    <section class="card doorbell">
+      <div class="card-head">
+        <h2><Icon name="bell" size={18} />{t('maison.accueil.devant_porte')}</h2>
+        <a class="more" href="#/cameras" aria-label={t('maison.accueil.toutes_cameras')}><Icon name="arrow-top-right" size={18} /></a>
+      </div>
+      {#if liveShown}
+        <div class="cam-live"><LiveVideo id={bell.id} onfail={() => (noLive = bell.id)} /></div>
+      {:else}
+        <CameraTile id={bell.id} name={bell.name} refresh={15} />
+      {/if}
+      <p class="muted small">{passage ? t('maison.accueil.dernier_passage', { when: relative(passage, home.now) }) : t('maison.accueil.personne')}</p>
+    </section>
+  {:else if id === 'remote'}
     <a class="card remote" href="#/salon">
       <span class="tv-object" aria-hidden="true">
-        <span class="screen" class:lit={tvOn}></span>
+        <span class="screen" class:lit={tvOn} class:paused={tvShows?.paused}>
+          {#if typeof tvImage === 'string' && tvImage && tvImageFailed !== tvImage}
+            <img src={tvImage} alt="" referrerpolicy="no-referrer" onerror={() => (tvImageFailed = tvImage)} />
+          {/if}
+        </span>
         <span class="stand"></span>
       </span>
       <span class="remote-text">
-        <strong>{t('maison.accueil.telecommande')}</strong>
-        <span class="muted">{tvOn ? t('maison.accueil.tele_allumee') : t('maison.accueil.tele_veille')}{playing ? ` · ${t('maison.accueil.son_joue')}` : ''}</span>
+        <strong>{t('maison.accueil.telecommande')}{tvPlace ? ` · ${tvPlace}` : ''}</strong>
+        <span class="muted">{tvShows
+            ? `${tvShows.line}${tvShows.paused ? ` · ${t('maison.accueil.tele_pause')}` : ''}`
+            : tvOn
+              ? t('maison.accueil.tele_allumee')
+              : t('maison.accueil.tele_veille')}{playing ? ` · ${t('maison.accueil.son_joue')}` : ''}</span>
       </span>
-      <span class="go"><Icon name="arrow-top-right" size={20} /></span>
     </a>
-
+  {:else if id === 'outside'}
     <a class="card outside" href="#/dehors">
-      <div class="card-head"><h2><Icon name="flower-outline" size={18} />{t('maison.accueil.dehors')}</h2><span class="more" aria-hidden="true"><Icon name="arrow-top-right" size={18} /></span></div>
+      <div class="card-head"><h2><Icon name="flower-outline" size={18} />{t('maison.accueil.dehors')}</h2></div>
       <div class="facts">
         <div><small>{t('maison.accueil.air')}</small><b>{aqiWord}</b></div>
         <div><small>UV</small><b class="num">{num(readOutside(value, 'uv_index', out.air), 0)}</b></div>
@@ -359,8 +534,8 @@
         {/if}
       </div>
     </a>
-  </div>
-</div>
+  {/if}
+{/snippet}
 
 <style>
   .cam-live {
@@ -478,48 +653,172 @@
     font-size: 14px;
   }
 
+  /* One flow: large blocks take the row, the others sit side by side when
+     there is room (two small ones abreast even on a phone). */
   .grid {
     display: grid;
-    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 20px;
     align-items: start;
+    /* A half-width block alone on its row lets the next one come beside it. */
+    grid-auto-flow: dense;
   }
 
-  .lights {
-    grid-column: span 8;
+  .col {
+    display: contents;
   }
 
-  .side {
-    grid-column: span 4;
-  }
-
-  .robot-slot {
-    grid-column: span 5;
+  .block {
+    min-width: 0;
     display: grid;
+    gap: 8px;
   }
 
-  .climate {
-    grid-column: span 7;
+  .block.full {
+    grid-column: 1 / -1;
   }
 
-  .doorbell {
-    grid-column: span 5;
-    grid-row: span 2;
+  /* A block with nothing to show (no routine yet) takes no place. */
+  .block:not(:has(*)) {
+    display: none;
   }
 
-  .remote {
-    grid-column: span 3;
+  /* A wide screen without a large block: one flow, three abreast. */
+  .grid.three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .outside {
-    grid-column: span 4;
+  /* A wide screen: a main column and a side one, each packed from the top. */
+  .grid.wide {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
   }
 
+  .grid.wide .col {
+    display: grid;
+    gap: 20px;
+    align-content: start;
+    min-width: 0;
+  }
+
+  .edit-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 4px 4px 12px;
+    border-radius: 999px;
+    background: var(--warm-soft);
+    color: var(--warm-ink);
+  }
+
+  .edit-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .edit-bar button {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border: 0;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--warm-ink) 12%, transparent);
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .edit-bar button:disabled {
+    opacity: 0.3;
+    cursor: default;
+  }
+
+  .customise {
+    justify-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    border-radius: 999px;
+    padding: 8px 14px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 650;
+    background: none;
+    color: var(--ink-3);
+    cursor: pointer;
+  }
+
+  .perso {
+    display: grid;
+    gap: 12px;
+  }
+
+  .perso-title,
+  .pick-hint {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--ink-3);
+  }
+
+  .away,
+  .pick-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .away button,
+  .pick-items button,
+  .perso-end button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    border-radius: 999px;
+    padding: 8px 14px;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 650;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    cursor: pointer;
+  }
+
+  .pick-items button.on,
+  .perso-end .done {
+    background: var(--warm-soft);
+    color: var(--warm-ink);
+  }
+
+  .perso-end {
+    display: flex;
+    justify-content: end;
+    gap: 8px;
+  }
+
+  .pick {
+    display: grid;
+    gap: 12px;
+  }
+
+  .pick-room {
+    display: grid;
+    gap: 6px;
+  }
+
+  .pick-room small {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink-3);
+  }
   .moods {
     grid-template-columns: minmax(0, 1fr);
-    margin-top: 18px;
-    padding-top: 16px;
-    border-top: 1px solid var(--line);
     display: grid;
     gap: 12px;
   }
@@ -575,7 +874,7 @@
 
   .tiles {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
     gap: 12px;
   }
 
@@ -596,7 +895,6 @@
     gap: 14px;
     color: inherit;
     text-decoration: none;
-    min-height: 168px;
     align-content: space-between;
     transition: transform 0.2s var(--ease);
   }
@@ -613,12 +911,29 @@
   }
 
   .screen {
+    display: block;
+    overflow: hidden;
     width: 96px;
     height: 56px;
     border-radius: 8px;
     background: #171c28;
     box-shadow: inset 0 0 0 3px #2a3142;
     transition: background 0.4s;
+  }
+
+  /* What plays, inside the frame (the gradient shows when there is no image). */
+  .screen img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 3px solid #2a3142;
+    border-radius: 8px;
+    object-fit: cover;
+    transition: opacity 0.4s;
+  }
+
+  .screen.paused img {
+    opacity: 0.55;
   }
 
   .screen.lit {
@@ -645,17 +960,6 @@
     font-size: 13px;
   }
 
-  .go {
-    align-self: end;
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    background: var(--surface-2);
-    display: grid;
-    place-items: center;
-    color: var(--ink-2);
-  }
-
   .outside {
     color: inherit;
     text-decoration: none;
@@ -664,7 +968,7 @@
 
   .facts {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    grid-template-columns: repeat(4, 1fr);
     gap: 8px;
   }
 
@@ -680,61 +984,22 @@
     font-weight: 650;
   }
 
-  /* Without the air-conditioning card the twelve-column grid no longer tiles:
-     a row is as tall as its tallest card (the energy side, the doorbell over
-     two rows) and leaves empty space under the short ones. On a wide screen
-     the cards then stack in columns, which leaves no hole whichever cards
-     the house has. */
-  @media (min-width: 1181px) {
-    .grid:not(:has(.climate)) {
-      display: block;
-      columns: 420px 3;
-      column-gap: 20px;
-    }
-
-    .grid:not(:has(.climate)) > * {
-      width: 100%;
-      margin: 0 0 20px;
-      break-inside: avoid;
-    }
-
-    /* Out of a grid, a card that is a link turns inline again and loses its
-       background. Block it, with no specificity, so a card that declares its
-       own display (the remote) keeps it. */
-    :where(.grid:not(:has(.climate))) > :where(a) {
-      display: block;
-    }
-  }
-
-  @media (max-width: 1180px) {
-    .lights,
-    .climate {
-      grid-column: span 12;
-    }
-
-    .side,
-    .doorbell {
-      grid-column: span 6;
-      grid-row: auto;
-    }
-
-    .remote,
-    .outside {
-      grid-column: span 6;
-    }
-  }
-
   @media (max-width: 760px) {
-    .grid > * {
-      grid-column: span 12 !important;
+    .grid {
+      gap: 14px;
     }
 
-    .tiles {
-      grid-template-columns: 1fr 1fr;
+    /* On a phone only the small blocks share a row. */
+    .block:not(.tiny) {
+      grid-column: 1 / -1;
     }
 
     .clims {
       grid-template-columns: 1fr;
+    }
+
+    .facts {
+      grid-template-columns: 1fr 1fr;
     }
   }
 </style>

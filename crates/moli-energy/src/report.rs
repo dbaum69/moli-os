@@ -91,6 +91,13 @@ pub fn floor(ms: u64, step: Step, tz: &TimeZone) -> Result<u64, EnergyError> {
     }
 }
 
+/// The local `hour` o'clock of the day starting at `day` (a local midnight):
+/// the civil hour, so 6:00 stays 6:00 on the days DST changes.
+pub fn at_hour(day: u64, hour: i8, tz: &TimeZone) -> Result<u64, EnergyError> {
+    let z = zoned(day, tz)?;
+    Ok(millis(&z.with().hour(hour).build().map_err(|e| bad(&e))?))
+}
+
 /// Start of the next bucket (days of 23 or 25 hours across DST). Floored
 /// again: where DST skips midnight, a day starts at 01:00 and the next one
 /// still starts at its own midnight.
@@ -117,6 +124,24 @@ pub fn max_count(step: Step) -> usize {
 
 /// Buckets covering `[from, to)`, every one present (zeros included).
 pub fn buckets(
+    rows: &[HourRow],
+    from: u64,
+    to: u64,
+    step: Step,
+    tz: &TimeZone,
+) -> Result<Vec<Bucket>, EnergyError> {
+    let mut out = exact_buckets(rows, from, to, step, tz)?;
+    for bucket in &mut out {
+        for amount in bucket.meters.values_mut() {
+            *amount = amount.rounded();
+        }
+    }
+    Ok(out)
+}
+
+/// Keep precision for subsequent sums. Rounding each hour before summing a
+/// week can accumulate several cents of error on small standby consumption.
+pub(crate) fn exact_buckets(
     rows: &[HourRow],
     from: u64,
     to: u64,
@@ -150,11 +175,6 @@ pub fn buckets(
                 .entry(row.meter.clone())
                 .or_default()
                 .add(row.kwh, row.cost);
-        }
-    }
-    for bucket in &mut out {
-        for amount in bucket.meters.values_mut() {
-            *amount = amount.rounded();
         }
     }
     Ok(out)
@@ -312,18 +332,20 @@ impl Period {
     }
 }
 
-/// This month at the pace so far (after a full day of data).
+/// This month at the pace so far (after a full day of data): `so_far` from
+/// `from` (the month's start) up to `reach` (now, or how far the late
+/// meters told), stretched to `month_end`.
 #[allow(clippy::cast_precision_loss)] // ms spans
-pub(crate) fn projection(month: &Period, now: u64, month_end: u64) -> Option<Amount> {
-    let elapsed = now.saturating_sub(month.from);
-    if elapsed < 24 * HOUR_MS || month_end <= month.from {
+pub(crate) fn projection(so_far: &Amount, from: u64, reach: u64, month_end: u64) -> Option<Amount> {
+    let elapsed = reach.saturating_sub(from);
+    if elapsed < 24 * HOUR_MS || month_end <= from {
         return None;
     }
-    let factor = (month_end - month.from) as f64 / elapsed as f64;
+    let factor = (month_end - from) as f64 / elapsed as f64;
     Some(
         Amount {
-            kwh: month.total.kwh * factor,
-            cost: month.total.cost.map(|c| c * factor),
+            kwh: so_far.kwh * factor,
+            cost: so_far.cost.map(|c| c * factor),
         }
         .rounded(),
     )
@@ -388,6 +410,33 @@ mod tests {
             next(month, Step::Month, &tz).unwrap(),
             at("2025-11-01T00:00[Europe/Paris]")
         );
+    }
+
+    #[test]
+    fn weekly_analysis_rounds_once_and_keeps_unknown_hourly_tariffs() {
+        let tz = paris();
+        let mut rows: Vec<_> = (0..168)
+            .map(|hour| HourRow {
+                meter: "charger".into(),
+                hour: hour * HOUR_MS,
+                kwh: 0.0036,
+                cost: Some(0.0006),
+            })
+            .collect();
+        let exact = exact_buckets(&rows, 0, 168 * HOUR_MS, Step::Hour, &tz).unwrap();
+        let sum = Amount::sum(exact.iter().map(|b| &b.meters["charger"])).rounded();
+        assert_eq!(sum.cost, Some(0.101));
+        assert_eq!(sum.kwh, 0.605);
+        let displayed = buckets(&rows, 0, 168 * HOUR_MS, Step::Hour, &tz).unwrap();
+        let premature = Amount::sum(displayed.iter().map(|b| &b.meters["charger"])).rounded();
+        assert_eq!(
+            premature.cost,
+            Some(0.168),
+            "display rounding must not feed an analysis"
+        );
+        rows[12].cost = None;
+        let exact = exact_buckets(&rows, 0, 168 * HOUR_MS, Step::Hour, &tz).unwrap();
+        assert_eq!(exact[12].meters["charger"].cost, None);
     }
 
     #[test]
@@ -490,8 +539,11 @@ mod tests {
         );
 
         let month = Period::of(&config, &rows, 0, 2 * 24 * HOUR_MS);
-        assert_eq!(projection(&month, HOUR_MS, 30 * 24 * HOUR_MS), None);
-        let pace = projection(&month, 2 * 24 * HOUR_MS, 30 * 24 * HOUR_MS).unwrap();
+        assert_eq!(
+            projection(&month.total, 0, HOUR_MS, 30 * 24 * HOUR_MS),
+            None
+        );
+        let pace = projection(&month.total, 0, 2 * 24 * HOUR_MS, 30 * 24 * HOUR_MS).unwrap();
         assert!((pace.kwh - 150.0).abs() < 1e-9, "pace.kwh={}", pace.kwh);
     }
 

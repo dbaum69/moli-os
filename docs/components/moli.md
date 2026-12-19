@@ -14,11 +14,45 @@ consigne d'un nœud « Moli écrit » (`house::private`) ; il lit `home`, `zone`
 [assistant]
 model = "gpt-4.1-mini"                 # la conversation
 builder_model = "gpt-4.1"              # dessiner des automatismes (rare, donc un modèle plus fort)
+# receipts_model = "gpt-4.1"           # lire les tickets de caisse du Cellier (un modèle qui voit les images) ; "" = model
 transcribe_model = "gpt-4o-mini-transcribe"   # voix → texte ; "" = pas de voix
 # base_url = "https://api.openai.com/v1"      # http://… pour un modèle local (pas de clé exigée)
 ```
 
 L'heure que Moli connaît est celle de la maison : `[server] timezone`.
+
+`enabled = false` : pas d'assistant du tout dans cette maison. Rien ne démarre et rien n'est gardé en
+mémoire : ni voix, ni récapitulatif, ni historique des échanges. Sans section `[assistant]`, Moli est
+là quand même, en attente d'une clé.
+
+### Son nom
+
+```toml
+[assistant]
+name = "Nova"                    # absent : « Moli »
+aliases = ["Novah", "Nouva"]     # facultatif : comment une transcription peut l'écrire
+```
+
+Chaque maison choisit le nom de son assistant ; « Moli » reste celui du projet et le nom par défaut.
+Le nom (des lettres, avec espaces, tirets ou apostrophes, 24 caractères au plus) est vérifié par
+`moli-os check-config`. Il est repris partout où l'assistant parle de lui ou est nommé : sa consigne
+(« Tu es Nova… »), le tableau de bord (`/api/session` et `/api/system` le donnent ; les textes de
+`locales/*` qui parlent de l'assistant disent `{assistant}`, rempli par `moli-i18n` et par `t()` dans
+l'interface), le titre de l'onglet du navigateur (« Moli OS - Nova » ; « Moli OS » sans nom choisi),
+le journal (« Nova (voix) ») et le récapitulatif. Ce qui parle du **produit** (Moli OS,
+l'appli Moli, « redémarrer Moli ») garde « Moli ».
+
+**À la sonnette**, la reconnaissance se fait sur le texte transcrit : le nouveau nom marche tout de
+suite (« Hey Nova… », « Dis Nova… », « Énova »), avec les mêmes tolérances qu'avant (majuscules,
+accents, mot collé à celui d'avant, nom de plusieurs mots entendu en un ou en plusieurs). Les
+façons dont une transcription écrit le nom ne se devinent pas : `aliases` les liste. Avec un nom
+choisi, « Moli » n'appelle plus l'assistant à la porte, sauf s'il est dans `aliases`. Les enceintes
+de la maison, elles, ne disent jamais ni le nom, ni « Moli », ni un autre mot de réveil : un boîtier
+vocal peut encore réagir à « Hey Moli ».
+
+**Le mot de réveil des boîtiers vocaux est une autre affaire** : il est détecté sur l'appareil par un
+modèle microWakeWord, et changer le nom ne le change pas. Voir « Le mot de réveil » dans
+[satellite-vocal.md](satellite-vocal.md).
 
 `quiet_during_tv = true` : un boîtier vocal se tait tant qu'un écran joue dans sa pièce, sauf s'il a fait
 quelque chose (voir [satellite-vocal.md](satellite-vocal.md)).
@@ -46,8 +80,9 @@ maison), **3** est libre (code, documentation). Un fournisseur déclare `tier` =
 peut recevoir ; il reçoit ce niveau et les moins sensibles, jamais le 0.
 
 `[[assistant.provider]]` (`id`, `base_url`, `model`, `tier`) et `[assistant.routes]` (`chat` obligatoire ; `voice`
-et `builder` suivent `chat` pour l'instant ; `audit` pour les tâches lourdes) remplacent `base_url` et `model` de
-`[assistant]` : ces champs, `builder_model` et `search_model` sont ignorés en mode fournisseurs, et la recherche
+et `builder` suivent `chat` pour l'instant ; `audit` pour les tâches lourdes ; `receipts` lit les tickets de caisse
+du Cellier, sinon le fournisseur de `chat`) remplacent `base_url` et `model` de
+`[assistant]` : ces champs, `builder_model`, `search_model` et `receipts_model` sont ignorés en mode fournisseurs, et la recherche
 web (qui passe par la recherche d'un fournisseur cloud) est coupée. Si le fournisseur de `chat` est chez soi,
 la voix cloud l'est aussi (`transcribe_model` et `speech_model` vidés : Ollama ne fait ni l'un ni l'autre) et les
 voix locales (Whisper, Piper) servent ; un fournisseur cloud garde la sienne. Un fournisseur nommé de niveau 1
@@ -172,7 +207,11 @@ numérotés `d1…dN` et leurs points) et les 25 outils du contrat (`tools/model
    `action (appui) [single|double|hold]` ; jamais une clé seule, ni un appui présenté comme un état.
 2. Boucle d'outils (6 tours maxi, le dernier sans outil) :
    - `show(cards)` : ce que l'écran affiche (`device`, `room`, `energy`, `weather`,
-     `remote`, `cameras`, `history`) ; cartes inventées ou masquées refusées.
+     `remote`, `cameras`, `history`, `custom`) ; cartes inventées ou masquées refusées.
+     `custom` : une carte de la maison (`home.json` › `cards`, #343) par son `id`, que le
+     prompt liste (« Cartes de la maison ») ; affichée comme sur l'Accueil, telle que le
+     serveur l'a résolue pour la personne (un invité n'a que ce qu'il peut voir), boutons
+     compris : chaque ordre passe par la garde.
    - `set(point, value)` : agit en `Origin::Assistant` → la garde s'applique comme à tout
      agent ; un ordre retenu revient à l'écran avec un bouton « Autoriser » (code PIN si
      besoin).
@@ -191,6 +230,39 @@ numérotés `d1…dN` et leurs points) et les 25 outils du contrat (`tools/model
    payants sont comptés, quoi que demande le modèle : 2 `web_search` et 1 `automation` au
    plus ; au-delà, l'outil répond « limite atteinte » et le tour continue. Le coût d'un
    brouillon (modèle `builder_model`) compte dans celui de l'échange.
+
+### Questions de maison et demandes composées
+
+Le chat général dispose aussi de `find(state, room?, kind?)` et `problems()` en
+lecture seule. Une question sur la maison appelle un outil de lecture, même si
+l'inventaire contient déjà une valeur. Une réponse appuyée sur une lecture reste
+audible quand une télévision joue ; le microphone se ferme ensuite pour éviter
+de prendre le film pour une relance. Les propos sans outil restent silencieux.
+
+`set.complete=false` conserve la boucle après un premier lot réussi lorsqu'il
+reste une vérification, une commande ou une analyse. `true` termine une demande
+entièrement traitée sans second appel au modèle ; une erreur ou une validation en
+attente revient toujours au modèle. Les confirmations longues après une lecture
+sont conservées. La télévision utilise les capacités déjà publiées par son pilote
+(application, touches, volume, lecture…) ; ouvrir une application ne prétend pas
+lancer un film précis.
+
+`energy` sans argument classe les puissances, avec nom, rôle, estimation et âge
+du relevé. Au-delà de cinq minutes, la puissance est historique, pas actuelle.
+Circuits et appareils se recouvrent : leurs valeurs ne s'additionnent pas.
+`period` accepte `today`, `yesterday`, `this_week` (lundi à maintenant),
+`last_week`, `last_7_days` (aujourd'hui et les six jours précédents), `this_month`,
+`last_month`, ou `custom` avec dates locales `from` incluse et `to` exclue.
+Le serveur additionne les tranches horaires, jusqu'à 366 jours, par compteur ;
+`meter` filtre un nom ou identifiant exact. Les compteurs inconnus et les périodes
+sans données ne valent jamais zéro. Un coût absent dans une tranche laisse le
+total inconnu. Un coût présent reste une somme enregistrée, hors abonnement :
+l'archive ne certifie pas la complétude tarifaire à l'intérieur d'une heure.
+Les paramètres `step` historiques restent disponibles. Le contrat entraîné du
+modèle maison garde son schéma et son traitement déterministe existants.
+
+Les analyses peuvent prendre deux ou trois phrases. Les ordres simples gardent
+une confirmation courte.
 
 ## Créer un automatisme (`auto.rs`)
 
@@ -317,6 +389,13 @@ masqué raccroche.
   `rapide` (1,2, le défaut de `speech_speed`), `tres_rapide` (1,4). Gardés dans
   `data/assistant.json` ; sans ce fichier, `speech_voice`/`speech_style` de `moli.toml`.
   ▶ à côté de chaque voix pour l'écouter.
+- **Mascotte** : `GET|PUT /api/assistant/mascot` choisit la tenue et l'accent de couleur
+  pour les écrans du foyer. Les préférences sont enregistrées dans `data/assistant.json`
+  avec celles de la voix. L'outil `mascot_action` et `POST /api/assistant/mascot/action`
+  déclenchent un salto, un coucou ou une danse à l'écran, à raison d'un geste toutes
+  les 2,5 secondes au plus, toutes sources confondues. Un fournisseur au contrat figé
+  conserve son schéma : Moli traite les demandes directes comme « Fais un salto »
+  localement. [Contrat REST et SSE](api.md#3-sse).
 - **Moli toujours présent** : sans `[assistant]` dans `moli.toml`, il démarre avec ses
   défauts et attend une clé (nouvelle installation).
 
@@ -344,6 +423,14 @@ le carillon avec un véritable décodeur FLAC.
 Un journal `voice spoken` ne prouve pas que le haut-parleur a joué la phrase : il est
 aussi émis lorsque le destinataire ferme le flux. La validation physique demande de
 vérifier la lecture sur le boîtier, après les tests de protocole et de format.
+
+`VoiceBrain::announcement_for` associe désormais le média préparé à un appareil
+de sortie et à un identifiant visuel sans droit de téléchargement. Sa méthode
+par défaut conserve la compatibilité des autres implémentations du cerveau.
+Le PCM de sortie alimente une enveloppe temporaire `voice_visual` destinée aux
+écrans : elle n'est ni une transcription ni un enregistrement. La production du
+son ne signale jamais le début de lecture. Les événements et les limites de
+synchronisation sont décrits dans [satellite-vocal.md](satellite-vocal.md#animation-vocale-des-écrans).
 
 ## Côté dashboard
 

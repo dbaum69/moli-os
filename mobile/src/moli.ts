@@ -15,8 +15,9 @@ import * as SecureStore from "expo-secure-store";
 import * as TaskManager from "expo-task-manager";
 import NetInfo from "@react-native-community/netinfo";
 import { Platform } from "react-native";
-import { currentHouse } from "./house";
+import { currentHouse, reachAt } from "./house";
 import { t } from "./texts";
+import { play } from "./variant";
 
 // iOS gives the Wi-Fi's name only when asked (and with the location granted
 // plus the Wi-Fi information entitlement, see app.json).
@@ -27,7 +28,7 @@ export const LOCATION_TASK = "moli-location";
 export const REGION_TASK = "moli-home-region";
 
 export type Home = { latitude: number; longitude: number; radius: number };
-/** `base`: the house it was made with (missing in pairings from before the app could change house). */
+/** `base`: the house it was made with, its address from anywhere (missing in pairings from before the app could change house). */
 export type Pairing = { id: string; token: string; home?: Home | null; base?: string };
 
 export async function pairing(): Promise<Pairing | null> {
@@ -162,10 +163,11 @@ export async function report(
   const token = await within(4000, currentPushToken());
   if (token && token !== pushSent) body.push_token = token;
   try {
+    const house = p.base ?? (await currentHouse());
+    if (!house) return;
+    const base = await reachAt(house);
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 15_000);
-    const base = p.base ?? (await currentHouse());
-    if (!base) return;
     const res = await fetch(`${base}/api/phones/${p.id}/report`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${p.token}` },
@@ -198,6 +200,8 @@ export async function report(
 export async function resume(): Promise<"always" | "foreground" | "ask" | "denied"> {
   const fg = await Location.getForegroundPermissionsAsync();
   if (fg.status !== "granted") return fg.canAskAgain && (await mayAsk()) ? "ask" : "denied";
+  // The Play build never asks for the background (not in its manifest).
+  if (play) return "foreground";
   const bg = await Location.getBackgroundPermissionsAsync();
   if (bg.status !== "granted") return bg.canAskAgain && (await mayAsk()) ? "ask" : "foreground";
   return startBackground();
@@ -221,6 +225,7 @@ async function mayAsk(): Promise<boolean> {
 export async function startBackground(): Promise<"always" | "foreground" | "denied"> {
   const fg = await Location.requestForegroundPermissionsAsync();
   if (fg.status !== "granted") return "denied";
+  if (play) return "foreground";
   const bg = await Location.requestBackgroundPermissionsAsync();
   if (bg.status !== "granted") return "foreground";
   const running = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK).catch(() => false);

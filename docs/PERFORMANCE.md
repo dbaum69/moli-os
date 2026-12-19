@@ -13,6 +13,41 @@ Assistant.
 
 ## Budget
 
+### Maison réelle, 11 décembre 2026 : la mémoire qui montait, trouvée et corrigée
+
+Même maison (139 appareils, 928 valeurs, 31 pilotes), même hôte, même configuration. Pages
+anonymes du conteneur (`memory.stat`), et octets réellement tenus par le programme (compteur
+d'allocateur, build de diagnostic, octets alloués moins libérés).
+
+| Build | 2 min | 9 à 12 min | 2 h |
+|---|---:|---:|---:|
+| Avant (build privé du 10 déc.) | 42 à 48 Mio | 52 Mio | 94 Mio (pic 124) |
+| Avec ces correctifs | 11 Mio | **14,6 à 15,5 Mio** (tenus : 8,9 Mio, plat) | à remesurer |
+| Correctifs + allocateur mimalloc | 18 Mio | 34 Mio | écarté |
+
+**Cause** : pas de fuite. Au démarrage, Moli relisait en entier des fichiers qui grossissent avec
+le temps (journal de 5 Mo, runs d'automatismes de 3 Mo, échanges de l'assistant) et en analysait
+toutes les lignes pour n'en garder que la fin. Il recopiait aussi les 500 derniers runs à chaque
+fin de run. L'allocateur de musl ne rend pas au système la mémoire de ces pics, qui grandissent
+avec les fichiers, donc avec le temps. **Correctifs** : lecture de la seule fin des fichiers
+(`moli_runtime::tail`), plus de copie des runs hors réécriture, échanges élagués sur place, annonces
+et images de caméra lâchées après leur délai, caches de pages SQLite réduits (1 Mo en écriture,
+512 Ko en lecture), catalogue d'une langue lu seulement si la maison la parle. mimalloc a été
+essayé et fait pire (34 Mio) : on garde l'allocateur de musl.
+
+Reste à confirmer sur plusieurs heures. L'alerte ci-dessous se ferme si le plateau tient.
+
+### Maison réelle, 27 novembre et 4 décembre 2026 : la mémoire monte avec le temps
+
+Mesures de l'hôte (`data/perf.jsonl`) sur une maison de 139 appareils et 928 valeurs, build
+privé proche de `main`, image de 22,7 Mo. Juste après un démarrage (27 nov.) : 29 Mio de pages
+anonymes (45 Mio RSS), environ 1 % de processeur avec 5 à 11 tableaux de bord ouverts,
+`/api/devices` p95 2,7 ms, `/api/automations` p95 24,5 ms. Une semaine plus tard (4 déc.),
+sans redémarrage : **114 Mio de pages anonymes** pour une limite de conteneur de 128 Mio
+(`memory.events` : plafond atteint plusieurs dizaines de milliers de fois, aucun arrêt forcé).
+**Alerte ouverte** : cause pas encore trouvée (cache SQLite d'un historique de 200 Mo,
+fuite, ou croissance attendue d'un tampon), à mesurer avant de conclure.
+
 ### Build actuel après stabilisation Matter — 15 novembre 2026
 
 Build x86_64 musl depuis le dépôt Moli seul avec le Dockerfile inchangé.
@@ -99,7 +134,7 @@ Hash et résultat : `tools/matter-e2e/RESULTS.md`.
 |---|---|---|
 | Mémoire (mémoire **anonyme** du cgroup : tas et piles, aucun cache de fichiers ; **la même définition pour Moli et HA** ; le RSS de Moli est noté à côté) | ≤ 32 Mio (plafond conteneur 128) | HA : ~2,1 Gio. Rester sous 1/50. |
 | CPU **au repos** (compteur du cgroup sur 30 s, aucun client connecté) | ≤ 0,5 % | HA : 1,5–2,5 %. Rien ne tourne pour rien. Une mesure faite avec un dashboard ouvert est notée « en usage » (nombre de connexions) et n'est pas jugée contre ce budget. |
-| Image | ≤ 25 Mo | HA : 2,3 Go. |
+| Image | ≤ 27,5 Mo | HA : 2,3 Go. Relevé de 25 à 26 Mo le 27 oct. 2026 (le Cellier), puis à 27,5 Mo le 28 oct. 2026 (achats et tickets, voir le journal). |
 | API, p95 | ≤ 25 ms (listes), ≤ 5 ms (santé) | Le dashboard doit répondre au doigt. |
 | Démarrage | ≤ 2 s jusqu'à « sain » | Un redémarrage ne doit rien coûter. |
 
@@ -132,6 +167,8 @@ Hash et résultat : `tools/matter-e2e/RESULTS.md`.
 | 2026-10-04 | 7,0 → 7,2 Mio anonyme (16,9 RSS) | 0,26 % (en usage) | 17,0 Mo | Pilote téléphones + appli mobile. Alerte « mémoire +43 % » mesurée avec **11 à 12 clients connectés** (réseau local et tunnel : appli mobile, tableaux de bord), bien plus que d'ordinaire ; latences `/api/automations` 28,4 ms à la 1re mesure (hôte chargé, charge 1,7), 14,8 ms à la remesure. Mémoire suivie 2 min 30 : 7,2 Mio stable (7 à 11 connexions), pas de croissance. **À revérifier au repos** (mesure de nuit) : si elle reste au-dessus de 5 Mio sans client, chercher. |
 | 2026-10-04 | 6,1 Mio anonyme (15,4 RSS) | 7 % → **0,32 %** | 17,2 Mo | Ambiances, cadran de clim, conseils d'énergie. Alerte au déploiement expliquée : un onglet de vérification était resté sur l'Accueil (image de la sonnette rafraîchie, comme le 3 oct.) : 4 à 9 % tant qu'il était ouvert, 0,1 à 0,5 % une fois fermé. Remesure : budget OK, `/api/energy` p95 7,9 ms. |
 | 2026-10-04 | 6,1 Mio anonyme (15,9 RSS) | 0,36 % | 17,5 Mo | Alerte `/api/automations` p95 35,1 ms (> 25), mesurée pendant le démarrage ; hors démarrage 16,4 ms, en hausse depuis 12 ms avec 10 brouillons de plus (103 automatismes). Profil local sur les vraies données : l'**empreinte** (graphe sérialisé puis SHA-256) recalculée 4 fois par automatisme et par listing était le gros du temps, puis la vérification qui copiait tout l'état de chaque appareil cité. Corrigé : `Hub::describe` (description + étiquette, sans l'état), une seule empreinte par vue, puis **empreintes gardées entre deux écritures** (oubliées sous le verrou d'écriture ; valider et lancer recalculent toujours). `/api/automations` **16,4 → 8,5 ms** (p95 9,6). |
+| 2026-10-27 | 8,6 Mio anonyme (20,9 RSS) | 0,38 % | 25,4 Mo | Le Cellier (`moli-pantry` : liste de courses, comparaison des drives, outils MCP, page) et les PR fusionnées depuis le 22 oct. Alerte image 25,4 Mo > 25 : 24,0 Mo avant ; image de `main` seule mesurée à part, le Cellier compte pour environ deux tiers de la hausse. Budget image relevé à 26 Mo (décision du mainteneur) ; mémoire, CPU et latences dans le budget. |
+| 2026-10-28 | 9,0 Mio anonyme (22,1 RSS) | 0,33 % | 26,8 Mo | Achats et scan de ticket du Cellier (`receipts`, lecture par un modèle de vision, pages Achats/Ticket/Statistiques) et les PR fusionnées dans `main` depuis le 27 oct. Alerte image 26,8 Mo > 26 : le binaire a pris 1,35 Mo, dont 0,73 Mo venus de `main` et 0,62 Mo des tickets. Budget image relevé à 27,5 Mo (décision du mainteneur) ; mémoire (÷79 face à HA), CPU (÷153) et latences (`/api/energy` p95 15,3 ms) dans le budget. |
 
 ## 2026-11-02 — observateur Somfy cloud, essai synthétique ARM64
 

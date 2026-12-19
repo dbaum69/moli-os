@@ -1,5 +1,7 @@
 //! Native IP Matter controller. Fabric private keys live only in the encrypted vault.
+mod btp;
 mod features;
+mod live;
 mod pairing;
 mod store;
 use matter_codec::Tag;
@@ -38,6 +40,11 @@ pub struct Config {
     pub pairing_idle_ms: Option<u64>,
     #[serde(default)]
     pub pairing_active_ms: Option<u64>,
+    /// The OpenThread border router's REST API (`192.168.1.x`, `otbr.local:8081`):
+    /// where a new Thread device paired from the interface gets the house's
+    /// Thread network (its active dataset), read at each pairing.
+    #[serde(default)]
+    pub otbr: Option<String>,
 }
 
 impl Config {
@@ -77,6 +84,8 @@ impl Driver for Matter {
         Box::pin(self.run(ctx))
     }
 }
+/// Nodes watched at most (one worker each).
+const MAX_NODES: usize = 64;
 fn failure() -> anyhow::Error {
     anyhow::anyhow!(moli_i18n::tr!("pilotes.matter.failed"))
 }
@@ -616,7 +625,37 @@ async fn ensure_fabric(controller: &MatterController) -> anyhow::Result<()> {
     Ok(())
 }
 impl Matter {
-    async fn run(&self, ctx: &mut DriverCtx) -> anyhow::Result<()> {
+    /// Registers the interface's way in ([`live::Service`]); its requests come
+    /// out of the returned receiver. Keep the service alive while running.
+    fn pairing(
+        &self,
+        ctx: &DriverCtx,
+        pace: Option<(Duration, Duration)>,
+    ) -> anyhow::Result<(
+        Arc<dyn moli_runtime::pairing::Pairing>,
+        mpsc::Receiver<live::Job>,
+    )> {
+        let otbr = match self.config.otbr.as_deref() {
+            Some(text) => Some(
+                live::border_router(text)
+                    .ok_or_else(|| anyhow::anyhow!(moli_i18n::tr!("pilotes.matter.otbr")))?,
+            ),
+            None => None,
+        };
+        let direct = live::Direct {
+            address: self.config.pairing_address,
+            pace,
+        };
+        let secrets = ctx.durable_secrets().ok_or_else(failure)?;
+        let (jobs, requests) = mpsc::channel(1);
+        let pairing: Arc<dyn moli_runtime::pairing::Pairing> =
+            Arc::new(live::Service::new(jobs, otbr, secrets, direct));
+        ctx.provide_pairing(&pairing);
+        Ok((pairing, requests))
+    }
+
+    /// The controller on its vault-kept fabric, with its attestation roots.
+    async fn controller(&self, ctx: &DriverCtx) -> anyhow::Result<MatterController> {
         let secrets = ctx.durable_secrets().ok_or_else(failure)?;
         let config = self.config.clone();
         let trust = tokio::task::spawn_blocking(move || {
@@ -636,16 +675,42 @@ impl Matter {
             .await
             .map_err(|_| failure())?;
         ensure_fabric(&controller).await?;
+        Ok(controller)
+    }
+
+    // One arm per source of work (watchers, pairing jobs, admin requests,
+    // commands, subscriptions): keeping them together makes the ordering and
+    // cancellation rules visible.
+    #[allow(clippy::too_many_lines)]
+    async fn run(&self, ctx: &mut DriverCtx) -> anyhow::Result<()> {
+        let controller = self.controller(ctx).await?;
         let pace = self.config.pairing_pace()?;
         pairing::pair(&controller, ctx, self.config.pairing_address, pace).await?;
         let nodes = controller.nodes().await.map_err(|_| failure())?;
-        anyhow::ensure!(nodes.len() <= 64, moli_i18n::tr!("pilotes.matter.failed"));
+        anyhow::ensure!(
+            nodes.len() <= MAX_NODES,
+            moli_i18n::tr!("pilotes.matter.failed")
+        );
+        // Pairing from the interface: the code reaches this running loop in
+        // memory, and the new node is watched at once (no restart).
+        let (_pairing, mut jobs) = self.pairing(ctx, pace)?;
+        // Administration from the interface: two explicit gestures (forget
+        // locally, remove a stale fabric on the device), never automatic.
+        let (administrations, mut admin_requests) = mpsc::channel(4);
+        let admin: Arc<dyn moli_runtime::matter_admin::MatterAdmin> =
+            Arc::new(live::AdminService::new(administrations));
+        ctx.provide_matter_admin(&admin);
+        let mut pairings = JoinSet::new();
+        let mut admin_jobs = JoinSet::new();
         let (tx, mut rx) = mpsc::channel(128);
         let mut workers = JoinSet::new();
+        let mut watched = BTreeSet::new();
+        let mut watchers: BTreeMap<u64, tokio::task::AbortHandle> = BTreeMap::new();
         for n in &nodes {
-            workers.spawn(watch(controller.node(n.node_id), tx.clone()));
+            watched.insert(n.node_id);
+            let handle = workers.spawn(watch(controller.node(n.node_id), tx.clone()));
+            watchers.insert(n.node_id, handle);
         }
-        drop(tx);
         let mut devices: BTreeMap<DeviceId, (u64, u16, Endpoint)> = BTreeMap::new();
         if nodes.is_empty() {
             ctx.wait_for(moli_i18n::tr!("pilotes.matter.waiting"));
@@ -654,7 +719,55 @@ impl Matter {
         }
         loop {
             tokio::select! {
-                _ = workers.join_next(), if !workers.is_empty() => return Err(failure()),
+                joined = workers.join_next(), if !workers.is_empty() => match joined {
+                    // A watcher we stopped on purpose (device forgotten).
+                    Some(Err(error)) if error.is_cancelled() => {}
+                    Some(Ok(())) => {}
+                    _ => return Err(failure()),
+                },
+                Some(job) = jobs.recv() => {
+                    pairings.spawn(live::pair(controller.clone(), job));
+                },
+                Some(request) = admin_requests.recv() => {
+                    match request {
+                        live::AdminRequest::Forget { node_id, reply } => {
+                            live::forget(
+                                &controller,
+                                &mut devices,
+                                &mut watchers,
+                                &mut watched,
+                                ctx,
+                                node_id,
+                                reply,
+                            ).await;
+                        }
+                        request => {
+                            let mut status = BTreeMap::<u64, (Option<String>, bool)>::new();
+                            for (node_id, _, meta) in devices.values() {
+                                let entry = status.entry(*node_id).or_insert((None, false));
+                                if entry.0.is_none() {
+                                    entry.0.clone_from(&meta.label);
+                                }
+                                entry.1 |= meta.online();
+                            }
+                            let controller = controller.clone();
+                            admin_jobs.spawn(async move {
+                                live::administer_network(&controller, request, status).await;
+                            });
+                        }
+                    }
+                },
+                Some(_) = admin_jobs.join_next(), if !admin_jobs.is_empty() => {},
+                Some(paired) = pairings.join_next(), if !pairings.is_empty() => {
+                    if let Ok(Some(node)) = paired
+                        && watched.len() < MAX_NODES
+                        && watched.insert(node)
+                    {
+                        let handle = workers.spawn(watch(controller.node(node), tx.clone()));
+                        watchers.insert(node, handle);
+                        ctx.ready();
+                    }
+                },
                 command = ctx.next_command() => {
                     let Some(mut command) = command else { return Ok(()); };
                     let target = devices.get(&command.device.id);
@@ -683,6 +796,9 @@ impl Matter {
                 },
                 Some(update) = rx.recv() => match update {
                     Update::Discovered(node,endpoints) => {
+                        // Forget can race with a discovery already queued by
+                        // the watcher. Once removed from `watched`, ignore it.
+                        if !watched.contains(&node) { continue; }
                         for id in rediscover(node, endpoints, &mut devices, |ep| ctx.device_id(&native(node, ep))) {
                             ctx.remove_device(&id);
                         }
@@ -841,6 +957,7 @@ mod tests {
             pairing_address: address.then(|| "[fd00::1]:5540".parse().unwrap()),
             pairing_idle_ms: idle,
             pairing_active_ms: active,
+            otbr: None,
         };
         assert_eq!(config(false, None, None).pairing_pace().unwrap(), None);
         assert_eq!(config(true, None, None).pairing_pace().unwrap(), None);
@@ -1210,6 +1327,63 @@ mod tests {
                 None
             );
         }
+    }
+    #[test]
+    fn a_measured_plug_is_one_device_with_native_metering_points() {
+        let mut report = vec![
+            (
+                path(1, 0x1d, 0),
+                Tlv::Array(vec![Tlv::Structure(vec![(
+                    Tag::Context(0),
+                    Tlv::Uint(0x10a),
+                )])]),
+            ),
+            (
+                path(1, 0x1d, 1),
+                Tlv::Array([6, 0x90, 0x91].map(Tlv::Uint).to_vec()),
+            ),
+        ];
+        for (cluster, features, attrs) in [(0x90, 2, vec![4, 0x0c, 8]), (0x91, 0b0101, vec![1])] {
+            report.extend([
+                (path(1, cluster, 0xfffc), Tlv::Uint(features)),
+                (path(1, cluster, 0xfffd), Tlv::Uint(1)),
+                (
+                    path(1, cluster, 0xfffb),
+                    Tlv::Array(attrs.into_iter().map(Tlv::Uint).collect()),
+                ),
+                (path(1, cluster, 0xfff9), Tlv::Array(vec![])),
+            ]);
+        }
+        let found = endpoints(&report);
+        assert_eq!(found.len(), 1);
+        let mut meta = found[&1].clone();
+        let points = meta.points();
+        let keys: Vec<_> = points.iter().map(|p| p.key.as_ref()).collect();
+        assert_eq!(keys, ["on", "power", "voltage", "current", "energy"]);
+        assert!(
+            points
+                .iter()
+                .all(|p| p.key.as_ref() == "on" || !p.access.write)
+        );
+        let subscribed = subscription_paths(&report, &found);
+        for (cluster, attribute) in [(0x90, 8), (0x90, 4), (0x90, 0x0c), (0x91, 1)] {
+            assert!(
+                subscribed
+                    .iter()
+                    .any(|p| p.cluster == Some(cluster) && p.attribute == Some(attribute)),
+                "{cluster:#x}/{attribute:#x}"
+            );
+        }
+        let energy = Tlv::Structure(vec![(Tag::Context(0), Tlv::Uint(1_500_000))]);
+        assert_eq!(
+            meta.state_updates(path(1, 0x91, 1), &energy),
+            vec![("energy", Value::Float(1.5))]
+        );
+        assert_eq!(
+            meta.state_updates(path(1, 0x90, 8), &Tlv::Null),
+            vec![("power", Value::Null)]
+        );
+        assert!(meta.plan("power", &Value::Float(1.0), false).is_none());
     }
     #[test]
     fn an_unanswered_order_reports_an_unknown_state() {

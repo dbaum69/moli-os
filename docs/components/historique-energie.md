@@ -46,13 +46,48 @@ Les compteurs cumulés deviennent des **kWh et des euros heure par heure**, gard
     compté hors ligne ni pendant un arrêt de Moli). Pour les prises Tuya, dont `add_ele`
     repart de zéro à chaque envoi et n'est pas un compteur fiable.
   - `estimate = true` (appareil seulement, sans `integrate` ni `power`) : une **lumière connectée** qui ne mesure rien ; `point` = un point de la lampe ou d'un luminaire `lumieres:…`. Moli estime sa puissance d'après le profil mesuré de son modèle (powercalc, licence MIT, condensé par `scripts/light-profiles.py` dans `crates/moli-energy/src/estimate.rs` : LCA006, LTW001, LWA017, L530) : luminosité, blanc ou couleur, veille éteinte, **0 quand elle est coupée au mur** ; un luminaire = la somme de ses ampoules. Comptée dans le temps comme `integrate`, jamais ajoutée aux totaux, `estimated: true` dans l'API, « ≈ estimé » à l'écran. Modèle inconnu : pas d'estimation (jamais de chiffre inventé).
+  - `share = { of = "<id>", while = "<point oui/non>" }` (appareil `integrate`) : **une prise,
+    deux choses**, par exemple un ordinateur et une imprimante 3D sur la même prise mesurée.
+    Les deux compteurs ont le même `point` ; celui qui porte `share` (l'imprimante) prend, tant
+    que `while` est vrai (`imprimante:…/printing`), ce que la prise tire **au-dessus de sa
+    médiane des 10 minutes d'avant** (la médiane ignore la chauffe qui précède de quelques secondes
+    l'« en impression ») ; celui nommé par `of` (l'ordinateur) garde le reste, et
+    tout quand `while` est faux. Si la prise reste sous cette base pendant 10 minutes
+    (l'ordinateur s'est endormi pendant l'impression), la base descend au plus haut de ces
+    10 minutes. Moli démarré pendant une impression (ou la prise entendue avant l'imprimante) : la base vient
+    de l'historique (dernier passage de `while` à vrai, médiane des 10 minutes d'avant) ; sans
+    historique, la plus basse lecture depuis.
+    C'est une estimation : l'ordinateur peut tirer plus ou moins pendant l'impression qu'avant.
+    Les deux compteurs n'exposent pas `power` (le point mesure les deux) : `power_w` vient du
+    partage.
   - Pas repris de HA : ses capteurs « powercalc » (estimations, pas des mesures).
+  - **Prises mesurées ajoutées seules** (`auto_plugs`, actif par défaut ; `auto_plugs = false`
+    dans `[energy]` pour s'en tenir aux compteurs écrits) : au démarrage, chaque appareil qui
+    se commande (un `on_off` écrivable) et donne **une seule** puissance en W devient un
+    `appliance` en `integrate`, d'id `auto-<id de l'appareil>` (`tuya:bf00…` →
+    `auto-tuya-bf00…` ; lettres et chiffres gardés, `:` devient `-`, tout autre caractère
+    s'écrit `_` et son code hexadécimal, `foo:bar-baz` → `auto-foo-bar_2dbaz` : deux appareils
+    n'ont jamais le même id), au nom de son étiquette. Lu dans l'inventaire gardé du lancement
+    précédent (`Hub::known_devices`), pour les instances configurées : une prise appairée
+    depuis apparaît au démarrage suivant. Jamais ajoutée au total ni retranchée du reste :
+    aucun chiffre de la maison ne change, une ligne s'ajoute (en ligne à part quand aucun
+    compteur de toute la maison ne donne « le reste »). Un appareil déjà lu par `[energy]`
+    (compteur, `power`, `price_point`, `feeds`, `[energy.live]`, `[energy.battery]`) garde sa
+    déclaration ; pour déclarer une prise ajoutée seule sans perdre son historique, reprendre
+    son id `auto-…`.
   - `history = true` : `point` donne une consommation déjà découpée par heure, en texte JSON
     (`[{"hour": ms, "kwh": …}]`), pour un service qui répond un jour après (pilotes `enedis` et
     `grdf` ; pour le gaz, `role = "gas"`, en kWh, sans `kwh_per_unit`). Chaque
     heure est classée à sa place, jamais étalée sur le moment du relevé ; ce qui est déjà classé
     reste. Le prix vient de `price`, pas de la période tarifaire. Si tous les compteurs `grid` et
-    `total` sont ainsi en retard, la projection du mois s'arrête à la dernière heure reçue.
+    `total` sont ainsi en retard (ou tous les compteurs `gas`), la projection du mois de cette
+    énergie se fait sur les **heures reçues** : un jour manquant (service en panne) ne compte ni
+    comme vide ni comme écoulé (`latest::reach`). Le résumé donne alors aussi `last_days` : pour
+    chaque énergie en retard, son dernier jour reçu et la moyenne des 7 jours précédents qui ont
+    un relevé (`latest::last_days`). Le jour du gaz est la **journée gazière**, de 6 h à 6 h (heure
+    locale, celle que GRDF publie et facture) : « le 20 » du gaz est ce que GRDF dit du 20, pas un
+    jour de minuit à minuit fait de deux journées gazières. L'historique, lui, reste découpé par
+    heure et par jour du calendrier.
   - `feeds = ["<device id>"]` : les appareils qu'un compteur alimente (par exemple le
     circuit d'une clim → cette clim) : leur carte montre sa puissance (« circuit partagé »
     s'il alimente autre chose). Les adaptateurs Daikin BRP069 vérifiés ne mesurent **pas**

@@ -11,5 +11,6 @@ tools/model/*
 !tools/model/contract
 agent
 mobile/
-target
 target-*
+companions/
+*-tests*.log

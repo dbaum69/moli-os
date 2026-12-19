@@ -144,7 +144,7 @@ pub(crate) async fn ambiances() -> Response {
 }
 
 /// Most lights one gesture reaches (a whole floor is fine).
-const MAX_AMBIANCE_LIGHTS: usize = 32;
+pub(crate) const MAX_AMBIANCE_LIGHTS: usize = 32;
 
 #[derive(Deserialize)]
 pub(crate) struct AmbianceBody {
@@ -163,6 +163,27 @@ pub(crate) struct AmbianceBody {
     actor: Option<String>,
 }
 
+/// The look asked for: one of an ambiance id, a colour or a white. Shared
+/// with MCP's `apply_ambiance`.
+pub(crate) fn look<'a>(
+    ambiance: Option<&str>,
+    color: Option<&'a str>,
+    white: Option<u32>,
+) -> Result<moli_ambiance::Look<'a>, (StatusCode, &'static str)> {
+    match (ambiance, color, white) {
+        (Some(id), None, None) => moli_ambiance::find(id)
+            .map(moli_ambiance::Look::Ambiance)
+            .ok_or((StatusCode::NOT_FOUND, "unknown ambiance")),
+        (None, Some(hex), None) if moli_core::color::hex_to_xy(hex).is_some() => {
+            Ok(moli_ambiance::Look::Color(hex))
+        }
+        (None, Some(_), None) => Err((StatusCode::BAD_REQUEST, "color: #rrggbb")),
+        (None, None, Some(k)) if (1500..=10_000).contains(&k) => Ok(moli_ambiance::Look::White(k)),
+        (None, None, Some(_)) => Err((StatusCode::BAD_REQUEST, "white: 1500 to 10000 K")),
+        _ => Err((StatusCode::BAD_REQUEST, "one of ambiance, color or white")),
+    }
+}
+
 /// A look for several lights at once: each order goes through the guard.
 pub(crate) async fn ambiance(
     State(hub): State<Hub>,
@@ -177,22 +198,9 @@ pub(crate) async fn ambiance(
             &format!("between 1 and {MAX_AMBIANCE_LIGHTS} lights"),
         );
     }
-    let look = match (&body.ambiance, &body.color, body.white) {
-        (Some(id), None, None) => match moli_ambiance::find(id) {
-            Some(a) => moli_ambiance::Look::Ambiance(a),
-            None => return error(StatusCode::NOT_FOUND, "unknown ambiance"),
-        },
-        (None, Some(hex), None) if moli_core::color::hex_to_xy(hex).is_some() => {
-            moli_ambiance::Look::Color(hex)
-        }
-        (None, Some(_), None) => return error(StatusCode::BAD_REQUEST, "color: #rrggbb"),
-        (None, None, Some(k)) if (1500..=10_000).contains(&k) => moli_ambiance::Look::White(k),
-        (None, None, Some(_)) => {
-            return error(StatusCode::BAD_REQUEST, "white: 1500 to 10000 K");
-        }
-        _ => {
-            return error(StatusCode::BAD_REQUEST, "one of ambiance, color or white");
-        }
+    let look = match look(body.ambiance.as_deref(), body.color.as_deref(), body.white) {
+        Ok(look) => look,
+        Err((status, message)) => return error(status, message),
     };
     for light in &body.lights {
         if let Err(no) = guest_may(&hub, &caller, light) {
@@ -254,7 +262,9 @@ pub(crate) async fn decide(
     {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e @ ApprovalError::CodeNeeded) => error(StatusCode::UNAUTHORIZED, &e.to_string()),
-        Err(e @ ApprovalError::HumanOnly) => error(StatusCode::FORBIDDEN, &e.to_string()),
+        Err(e @ (ApprovalError::HumanOnly | ApprovalError::OpeningNeedsPerson)) => {
+            error(StatusCode::FORBIDDEN, &e.to_string())
+        }
         Err(e @ (ApprovalError::Unknown | ApprovalError::Expired)) => {
             error(StatusCode::GONE, &e.to_string())
         }
@@ -396,6 +406,8 @@ pub(crate) async fn session(
         // The house's language, and those it could speak.
         "language": moli_i18n::language(),
         "languages": moli_i18n::languages(),
+        // The name the house gave its assistant (« Moli » by default).
+        "assistant": moli_i18n::assistant(),
         // May change the code: an owner, or anyone with the current code in
         // a house without owners.
         "can_change": owner || (!humans.has_owners() && humans.pin_configured()),
@@ -749,6 +761,8 @@ pub(crate) async fn home(
             Err(_) => serde_json::Map::new(),
         },
     };
+    // A card name the dashboard does not know is left out: said in the log.
+    crate::home_layout::log_once(&serde_json::Value::Object(layout.clone()));
     // The house's position is not the dashboard's business (a guest reads this too).
     layout.remove("location");
 
@@ -760,10 +774,14 @@ pub(crate) async fn home(
         None => None,
     };
     // A guest learns no room beyond the devices it sees.
-    let devices = match caller.person.as_ref().filter(|p| p.is_guest()) {
+    let guest = caller.person.as_ref().filter(|p| p.is_guest());
+    let devices = match guest {
         Some(guest) => guest.guest_view(&hub).0.devices,
         None => hub.snapshot().devices,
     };
+    // The house's own cards: bounded, and only what this caller sees.
+    crate::home_layout::cards(&mut layout, &devices, guest.is_some());
+    crate::home_layout::people(&mut layout, guest.map(|g| g.id.as_str()));
     let rooms: Vec<&str> = devices
         .iter()
         .filter_map(|d| d.label.room.as_deref().or(d.device.native_room.as_deref()))
@@ -1276,9 +1294,11 @@ mod home_tests {
         let response = home(
             State(hub),
             Caller {
+                admin_agent: None,
                 via: crate::caller::Via::Lan,
                 key: "192.168.0.20".into(),
                 person: None,
+                remote: false,
             },
             Extension(HomeFile(Some(path.clone()))),
             Extension(PlanDir(None)),

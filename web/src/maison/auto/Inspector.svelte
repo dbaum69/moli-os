@@ -3,6 +3,8 @@
   import PointPicker from './PointPicker.svelte';
   import Fields from './Fields.svelte';
   import { CATALOG, pointSpec, ruleText } from '../lib/auto.svelte.js';
+  import { hub } from '../../lib/hub.svelte.js';
+  import { nameOf } from '../lib/home.svelte.js';
   import { t } from '../../lib/i18n.svelte.js';
 
   /** Settings of the selected step. Every change goes through `onupdate`
@@ -26,6 +28,13 @@
     const rules = node.rules.map((r, j) => (j === i ? { ...r, ...patch } : r));
     set({ rules });
   }
+  // The devices that give images, for a message's picture.
+  const cameras = $derived(
+    Object.values(hub.devices)
+      .filter((d) => d.camera)
+      .map((d) => ({ id: d.id, name: nameOf(d.id) }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  );
   function ruleOf(kind) {
     if (kind === 'sun') return { kind: 'sun', is: 'night' };
     if (kind === 'time') return { kind: 'time', after: '22:00', before: '06:00', days: [] };
@@ -63,7 +72,7 @@
               <option value="ne">{t('automatismes.inspecteur.nest_pas')}</option>
             </select>
           {/if}
-          <Fields kind="value" point={r.point} value={r.value} onchange={(v) => change({ value: v })} />
+          <Fields kind="value" readable point={r.point} value={r.value} onchange={(v) => change({ value: v })} />
         </div>
       {/if}
     {:else if r.kind === 'time'}
@@ -169,7 +178,7 @@
       <PointPicker point={node.point} mode="write" onpick={(p) => set({ point: p, value: defaultValue(p) })} />
       {#if node.point}
         <span class="lbl">{t('automatismes.inspecteur.mettre_sur')}</span>
-        <Fields kind="value" point={node.point} value={node.value} onchange={(v) => set({ value: v })} />
+        <Fields kind="value" readable point={node.point} value={node.value} onchange={(v) => set({ value: v })} />
       {/if}
     {:else if node.type === 'toggle'}
       <span class="lbl">{t('automatismes.inspecteur.quel_appareil')}</span>
@@ -195,6 +204,22 @@
             }}>{t('automatismes.inspecteur.canal.' + c)}</button>
         {/each}
       </div>
+      {#if (node.channels ?? []).includes('telephone')}
+        <label class="check">
+          <input type="checkbox" checked={!!node.open_app} onchange={(e) => set({ open_app: e.currentTarget.checked })} />
+          {t('automatismes.inspecteur.ouvrir_appli')}
+        </label>
+        {#if node.open_app}<p class="hint">{t('automatismes.inspecteur.aide_ouvrir_appli')}</p>{/if}
+      {/if}
+      {#if (node.channels ?? []).some((c) => c === 'telephone' || c === 'telegram') && (cameras.length || node.image)}
+        <span class="lbl">{t('automatismes.inspecteur.image')} <small>{t('automatismes.inspecteur.facultatif')}</small></span>
+        <select value={node.image ?? ''} onchange={(e) => set({ image: e.currentTarget.value || null })}>
+          <option value="">{t('automatismes.inspecteur.sans_image')}</option>
+          {#each cameras as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+          {#if node.image && !cameras.some((c) => c.id === node.image)}<option value={node.image}>{node.image}</option>{/if}
+        </select>
+        {#if node.image}<p class="hint">{t('automatismes.inspecteur.aide_image')}</p>{/if}
+      {/if}
       <span class="lbl">{t('automatismes.inspecteur.titre')} <small>{t('automatismes.inspecteur.facultatif')}</small></span>
       <input value={node.title ?? ''} onchange={(e) => set({ title: e.currentTarget.value || null })} />
       <span class="lbl">{t('automatismes.inspecteur.message')}</span>
@@ -379,6 +404,19 @@
 
   .link.danger {
     color: var(--alert);
+  }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+  }
+
+  .check input {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--warm);
   }
 
   .hint {

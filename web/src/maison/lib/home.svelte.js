@@ -4,7 +4,7 @@
 import { orderError } from './errors.js';
 import { hub, connect, login, decide, refreshSession } from '../../lib/hub.svelte.js';
 import { t, locale } from '../../lib/i18n.svelte.js';
-import { canWrite, enumChoice, powerPoint, knownDeviceKind, positionPoint, coverOrder, isValve, impulsePoints, alarmPoint } from './capabilities.js';
+import { canWrite, enumChoice, powerPoint, knownDeviceKind, positionPoint, coverOrder, isValve, isZigbeeClimate, impulsePoints, alarmPoint, isHeatSource } from './capabilities.js';
 import { coverPositionTarget } from './cover-controls.js';
 
 export { hub };
@@ -21,6 +21,8 @@ export const home = $state({
   /** theme preference: 'auto' follows daylight */
   theme: readPref('maison-theme', 'auto'),
   now: Date.now(),
+  /** the menu's pages that have something to show (set by the menu) */
+  present: [],
 });
 
 export function readPref(key, fallback) {
@@ -65,7 +67,25 @@ export async function reloadLayout() {
   }
 }
 
+/** A card put on the Accueil (`on`) or taken off it, by a person (#343):
+ *  home.json `home` rewritten by the server, the layout read again. */
+export async function placeCard(name, on) {
+  try {
+    const res = await fetch(`/api/home/cards/${encodeURIComponent(name)}`, { method: on ? 'POST' : 'DELETE' });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error ?? res.statusText);
+    await reloadLayout();
+    return true;
+  } catch (err) {
+    note(err.message, 'warn');
+    return false;
+  }
+}
+
 export function note(text, tone = 'info') {
+  // The same words already on screen: once is enough (fifteen volume presses
+  // that all fail must not stack fifteen banners).
+  if (home.notes.some((n) => n.text === text && n.tone === tone)) return;
   const id = Date.now() + Math.random();
   home.notes = [...home.notes, { id, text, tone }];
   setTimeout(() => (home.notes = home.notes.filter((n) => n.id !== id)), 4500);
@@ -149,6 +169,13 @@ export function plantNeeds(d) {
 }
 export const leak = (id) => value(id, 'water_leak') === true || value(id, 'watersensor_state') === 'alarm';
 
+/** Smoke and water, from any sensor that knows it: said on every Accueil. */
+export const dangers = () =>
+  Object.values(hub.devices).flatMap((d) => [
+    ...(value(d.id, 'smoke') === true ? [{ tone: 'alert', icon: 'fire', text: t('maison.accueil.fumee', { name: nameOf(d.id) }), href: '#/pieces' }] : []),
+    ...(leak(d.id) ? [{ tone: 'alert', icon: 'water', text: t('maison.accueil.fuite', { name: nameOf(d.id) }), href: '#/pieces' }] : []),
+  ]);
+
 /** Someone is there: any point the server reads as presence (`occupancy`,
  *  `presence` of a mmWave radar, `motion`), whatever its key, or Tuya's `pir`. */
 export const motion = (id) =>
@@ -157,7 +184,8 @@ export const motion = (id) =>
 
 /** A sensor's battery (not a phone's: it charges). */
 export function lowBattery(id) {
-  if (device(id)?.points.some((p) => p.key === 'charging')) return false;
+  // A phone, or the person who carries it, is charged every day: not a cell to change.
+  if (device(id)?.points.some((p) => p.key === 'charging' || p.key === 'latitude')) return false;
   if (value(id, 'battery_low') === true || value(id, 'battery_state') === 'low') return true;
   const pct = value(id, 'battery_percentage') ?? value(id, 'battery');
   return typeof pct === 'number' && pct <= 15;
@@ -336,10 +364,12 @@ export function deviceKind(d) {
   const known = knownDeviceKind(d);
   if (known) return known;
   if (alarmPoint(d)) return 'alarm';
+  if (has(d, 'mow') && has(d, 'dock') && has(d, 'battery')) return 'mower';
   if (has(d, 'clean') && has(d, 'battery')) return 'vacuum';
+  if (isHeatSource(d)) return 'source';
   // A heat pump, or a heating circuit (the three set points a thermostat or a valve never has together).
   if (has(d, 'compressor_active') || (has(d, 'mode', true) && has(d, 'comfort_temperature') && has(d, 'reduced_temperature'))) return 'heating';
-  if (has(d, 'target_temperature') || (has(d, 'heat_setpoint') && has(d, 'cool_setpoint')) || isValve(d)) return 'climate';
+  if (has(d, 'target_temperature') || (has(d, 'heat_setpoint') && has(d, 'cool_setpoint')) || isValve(d) || isZigbeeClimate(d)) return 'climate';
   if (has(d, 'playing') && has(d, 'volume')) return 'speaker';
   if (positionPoint(d) || coverOrder(d) || has(d, 'percent_control'))
     return 'cover';
@@ -366,10 +396,12 @@ export function roomList() {
   const map = new Map(defs.filter((r) => !r.added).map((r) => [r.name, []]));
   // A fixture's bulbs and relay show inside it, not beside it.
   const inFixture = new Set(Object.values(hub.devices).filter(isFixture).flatMap((d) => d.members ?? []));
+  // A heat source's relay is driven by Moli alone: no plug to press in its room.
+  const inSource = new Set(Object.values(hub.devices).filter(isHeatSource).flatMap((d) => d.members ?? []));
   for (const d of Object.values(hub.devices)) {
-    if (hidden(d.id) || inFixture.has(d.id)) continue;
-    // A heat pump and its circuits live on the Chauffage page, not on a room's card.
-    if (deviceKind(d) === 'heating') continue;
+    if (hidden(d.id) || inFixture.has(d.id) || inSource.has(d.id)) continue;
+    // A heat pump, its circuits and a heat source live on the Chauffage page, not on a room's card.
+    if (['heating', 'source'].includes(deviceKind(d))) continue;
     const room = roomOf(d);
     if (!room) continue;
     if (!map.has(room)) map.set(room, []);
@@ -437,7 +469,9 @@ export async function act(point, val, label) {
       home.held = { id: body.pending, point, reason: body.reason, label };
       return 'held';
     }
-    if (!res.ok) throw new Error(body.error ?? res.statusText);
+    // Never an empty message: a relay's own error page has no `error`, and
+    // over HTTP/2 no status text either.
+    if (!res.ok) throw new Error(body.error || res.statusText || `HTTP ${res.status}`);
     setTimeout(() => {
       if (hub.pending[point] === val) delete hub.pending[point];
     }, 8000);
@@ -504,6 +538,16 @@ export function toggle(id, label, point = null) {
   const current = value(id, key);
   const next = typeof current === 'string' ? (truthy(current) ? 'OFF' : 'ON') : !truthy(current);
   return act(`${id}/${key}`, next, label ?? nameOf(id));
+}
+
+/** Several lights on or off in one gesture: those that answer and are not there yet. */
+export function switchAll(ids, on, label) {
+  for (const id of ids) {
+    const d = device(id);
+    const key = powerKey(d);
+    if (!key || !canWrite(d, key) || !reachable(id) || isOn(id) === on) continue;
+    act(`${id}/${key}`, typeof value(id, key) === 'string' ? (on ? 'ON' : 'OFF') : on, label);
+  }
 }
 
 /** « C'est moi » : opens a human session with the code, then lets the

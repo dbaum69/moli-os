@@ -9,6 +9,7 @@
 //! [`Event`]: moli_core::Event
 
 mod addresses;
+pub mod changes;
 mod device_cache;
 #[cfg(test)]
 mod device_cache_tests;
@@ -17,14 +18,18 @@ pub mod guard;
 mod hub;
 mod journal_log;
 mod labels;
+pub mod matter_admin;
 pub mod media;
+pub mod pairing;
 mod private_state;
 mod private_state_handle;
 mod secrets;
 mod state_cache;
 mod stats;
 pub mod supervisor;
+pub mod tail;
 pub mod voice;
+pub mod voice_visual;
 
 pub use addresses::KnownAddress;
 pub use driver::{BoxFuture, CommandRequest, Driver, DriverCtx, MediaPublisher};
@@ -34,6 +39,9 @@ pub use hub::{
     Opener, Snapshot, opener,
 };
 pub use private_state_handle::PrivateState;
-pub use secrets::{DurableLease, DurableSecrets, MasterKey, forget_secret, get_secret, set_secret};
+pub use secrets::{
+    DurableLease, DurableSecrets, MasterKey, forget_secret, get_secret, insert_secret_if_absent,
+    secret_names, set_secret,
+};
 pub use stats::Stats;
 pub use supervisor::spawn_driver;

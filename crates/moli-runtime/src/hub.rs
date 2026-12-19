@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use moli_core::{
     Action, ApprovalRequest, Decision, Device, DeviceId, DriverStatus, Event, InstanceId,
-    JournalEntry, Kind, Label, Origin, Outcome, PointId, PointSpec, Sample, Semantic, Value,
-    ValueError, now_ms, validate,
+    JournalEntry, Kind, Label, MatterAdminOperation, Origin, Outcome, PointId, PointSpec, Sample,
+    Semantic, Value, ValueError, now_ms, validate,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -19,6 +19,7 @@ use crate::device_cache::{self, CachedDevice};
 use crate::driver::CommandRequest;
 use crate::guard::{GuardPolicy, GuardStatus, Verdict};
 use crate::journal_log::JournalLog;
+use crate::matter_admin::RemovedFabric;
 use crate::secrets::{self, MasterKey, SecretStore};
 use crate::state_cache::{self, States};
 use crate::{Stats, labels};
@@ -49,6 +50,12 @@ pub struct HubOptions {
     /// A mirror of a house that runs elsewhere: every order is journaled
     /// and refused ([`CommandError::Mirror`]), none reaches a driver.
     pub mirror: bool,
+    /// Devices (ids) a mirror still commands, on purpose: one speaker to try
+    /// announcements on while the rest of the house stays the real one's.
+    pub mirror_except: Vec<String>,
+    /// Where the history of configuration changes and its restore points
+    /// live. `None` keeps the history in memory, without restore points.
+    pub changes: Option<crate::changes::ChangesOptions>,
 }
 
 impl Default for HubOptions {
@@ -64,6 +71,8 @@ impl Default for HubOptions {
             event_capacity: 1024,
             command_timeout: Duration::from_secs(5),
             mirror: false,
+            mirror_except: Vec::new(),
+            changes: None,
         }
     }
 }
@@ -109,9 +118,18 @@ pub enum ApprovalError {
     /// Approving it wants the code typed now (`[guard] code_each_time`).
     #[error("the house's code is needed for this order, each time")]
     CodeNeeded,
+    /// An admin agent may not open the way into the house (a lock, a
+    /// garage door, a gate) unless the house allows it (`[mcp.admin]
+    /// openings`): a person approves.
+    #[error("opening a lock, a garage door or a gate: a person approves it")]
+    OpeningNeedsPerson,
     #[error("approved, but the order failed: {0}")]
     Command(CommandError),
 }
+
+/// The point that connects a cloud account (Alexa, Engie…): the address of
+/// the provider's last sign-in page.
+const SIGN_IN: &str = "sign_in";
 
 /// How long a held order waits for a human.
 const APPROVAL_TTL_MS: u64 = 10 * 60 * 1000;
@@ -242,6 +260,9 @@ struct Prepared {
     /// changes nothing when it was; a momentary point (a gate's pulse) is
     /// never resent.
     confirm: bool,
+    /// An image the order carries to its driver (a camera's, for a
+    /// message): beside the value, never in it, so never journaled.
+    attachment: Option<Arc<crate::media::Image>>,
 }
 
 /// An order held for a human, and who asked for it.
@@ -454,6 +475,8 @@ struct Inner {
     /// The latest order sent to each point, numbered: a followed order gives
     /// way to a newer one on the same point (see [`CONFIRM_WINDOW`]).
     orders: Mutex<HashMap<PointId, u64>>,
+    /// The history of configuration changes (labels, automations).
+    changes: crate::changes::Changes,
     opts: HubOptions,
     started: Instant,
 }
@@ -517,6 +540,15 @@ struct Model {
     printers: HashMap<DeviceId, Arc<dyn crate::media::PrintSink>>,
     lives: HashMap<DeviceId, Arc<dyn crate::media::LiveSource>>,
     reviews: HashMap<DeviceId, Arc<dyn crate::media::ReviewSource>>,
+    /// Drivers that pair new devices on request, held weakly: a stopped
+    /// driver drops its own and disappears from here.
+    pairings: Vec<(InstanceId, std::sync::Weak<dyn crate::pairing::Pairing>)>,
+    /// Drivers that administer their devices on request, held weakly like
+    /// [`Self::pairings`].
+    matter_admins: Vec<(
+        InstanceId,
+        std::sync::Weak<dyn crate::matter_admin::MatterAdmin>,
+    )>,
 }
 
 #[derive(Debug)]
@@ -534,6 +566,16 @@ struct DriverSlot {
 struct Journal {
     entries: VecDeque<Arc<JournalEntry>>,
     next_id: u64,
+}
+
+/// What the journal keeps of an order's value. A sign-in (`sign_in`: the
+/// address a login page ends on, with its one-time code and the account's
+/// identity) is never written down: the order itself is.
+fn journaled(point: &PointId, value: Value) -> Value {
+    match point.split() {
+        Some((_, SIGN_IN)) => Value::Null,
+        _ => value,
+    }
 }
 
 impl Hub {
@@ -626,6 +668,7 @@ impl Hub {
             published: Mutex::new(HashMap::new()),
             voice: std::sync::OnceLock::new(),
             orders: Mutex::new(HashMap::new()),
+            changes: crate::changes::Changes::open(opts.changes.clone()),
             opts,
             started: Instant::now(),
         })))
@@ -651,6 +694,23 @@ impl Hub {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.0.events.subscribe()
+    }
+
+    /// An output clip's transient visual signal; no state, journal or history row.
+    pub fn voice_visual(&self, device: DeviceId) -> Option<crate::voice_visual::VoiceVisual> {
+        crate::voice_visual::VoiceVisual::new(self.0.events.clone(), device)
+    }
+
+    pub fn mascot_appearance_changed(&self, appearance: moli_core::MascotAppearance) {
+        self.emit(Event::MascotAppearance { appearance });
+    }
+
+    pub fn mascot_action(&self, id: String, action: moli_core::MascotAction) {
+        self.emit(Event::MascotAction {
+            id,
+            action,
+            ts: moli_core::now_ms(),
+        });
     }
 
     #[must_use]
@@ -682,6 +742,25 @@ impl Hub {
     pub fn device(&self, id: &DeviceId) -> Option<DeviceView> {
         let model = self.read();
         model.devices.get(id).map(|d| model.view(d))
+    }
+
+    /// Every device as its driver last described it (kept across restarts,
+    /// so known before the drivers start again), with its label. Dormant
+    /// instances included: the caller keeps the ones it runs.
+    #[must_use]
+    pub fn known_devices(&self) -> Vec<(Arc<Device>, Label)> {
+        let model = self.read();
+        model
+            .cached_devices
+            .values()
+            .map(|cached| {
+                let id = &cached.device.id;
+                (
+                    Arc::clone(&cached.device),
+                    model.labels.get(id).cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
     }
 
     /// A device's description and label, without copying its state: for
@@ -803,6 +882,55 @@ impl Hub {
         actor: Option<String>,
         caller: Option<&str>,
     ) -> Result<(), CommandError> {
+        self.command_judged(point, value, origin, actor, caller, false, None)
+            .await
+    }
+
+    /// [`Hub::command`] with an image beside the value, for the driver that
+    /// sends it on (a message with a camera's image). The order is judged,
+    /// journaled and followed as any other; the image is never journaled,
+    /// and an order held for a human does not keep it (it leaves without,
+    /// once approved). A driver that takes no image ignores it.
+    pub async fn command_with_image(
+        &self,
+        point: &PointId,
+        value: Value,
+        origin: Origin,
+        actor: Option<String>,
+        image: Arc<crate::media::Image>,
+    ) -> Result<(), CommandError> {
+        self.command_judged(point, value, origin, actor, None, false, Some(image))
+            .await
+    }
+
+    /// [`Hub::command_from`] for an order heard by a physical voice
+    /// satellite (the assistant knows it from the turn's server-side origin,
+    /// never from what a client declares). With `[guard] voice_lights`, a
+    /// light switched on or off is judged as the household's at its
+    /// dashboard (see [`Hub::voice_light`]); any other order, or without the
+    /// setting, is the assistant's as usual. Journaled as the assistant's.
+    pub async fn voice_command(
+        &self,
+        point: &PointId,
+        value: Value,
+        actor: Option<String>,
+        caller: Option<&str>,
+    ) -> Result<(), CommandError> {
+        self.command_judged(point, value, Origin::Assistant, actor, caller, true, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn command_judged(
+        &self,
+        point: &PointId,
+        value: Value,
+        origin: Origin,
+        actor: Option<String>,
+        caller: Option<&str>,
+        voice: bool,
+        attachment: Option<Arc<crate::media::Image>>,
+    ) -> Result<(), CommandError> {
         let started = Instant::now();
         // Absurd inputs are refused before anything, and journaled without
         // their bulk (the journal is not a place to store what an agent sent).
@@ -827,8 +955,19 @@ impl Hub {
         // `0` and `0.0` are one number), not as it was spelt.
         let result = match self.prepare(point, &value) {
             Err(e) => Err(e),
-            Ok(prepared) => match self.verdict_for(point, &prepared.value, origin) {
-                Verdict::Allow => self.send_followed(prepared, origin, actor.as_ref()).await,
+            Ok(mut prepared) => match self.verdict_for(
+                point,
+                &prepared.value,
+                if voice && self.voice_light(point, &prepared.value) {
+                    Origin::Household
+                } else {
+                    origin
+                },
+            ) {
+                Verdict::Allow => {
+                    prepared.attachment = attachment;
+                    self.send_followed(prepared, origin, actor.as_ref()).await
+                }
                 Verdict::Approval(reason) => {
                     let id = self.hold(
                         point,
@@ -855,12 +994,123 @@ impl Hub {
             actor,
             Action::Command {
                 point: point.clone(),
-                value,
+                value: journaled(point, value),
             },
             outcome,
             started,
         );
         result
+    }
+
+    /// [`Hub::command`] for credentials a person hands over once (an OAuth
+    /// sign-in code). The value reaches the driver but is journaled as
+    /// `Value::Null`: it must never appear in the journal, `get_journal`, or
+    /// the approvals list. The calling surface verified the caller (owner,
+    /// fresh PIN), so the guard and the approval queue do not see this order.
+    pub async fn command_redacted(
+        &self,
+        point: &PointId,
+        value: Value,
+        origin: Origin,
+        actor: Option<String>,
+    ) -> Result<(), CommandError> {
+        let started = Instant::now();
+        let oversized = point.as_str().len() > MAX_POINT
+            || matches!(&value, Value::Text(t) if t.chars().count() > moli_core::MAX_TEXT);
+        if oversized {
+            let short: String = point.as_str().chars().take(MAX_POINT).collect();
+            let error = CommandError::Invalid(ValueError::TooLong);
+            self.record(
+                origin,
+                actor,
+                Action::Command {
+                    point: PointId::from(short),
+                    value: Value::Null,
+                },
+                Outcome::Err(error.to_string()),
+                started,
+            );
+            return Err(error);
+        }
+        let prepared = match self.prepare_redacted(point, &value) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.record(
+                    origin,
+                    actor,
+                    Action::Command {
+                        point: point.clone(),
+                        value: Value::Null,
+                    },
+                    Outcome::Err(e.to_string()),
+                    started,
+                );
+                return Err(e);
+            }
+        };
+        let result = self.send(prepared, origin).await;
+        let outcome = match &result {
+            Ok(()) => Outcome::Ok,
+            Err(e) => Outcome::Err(e.to_string()),
+        };
+        self.record(
+            origin,
+            actor,
+            Action::Command {
+                point: point.clone(),
+                value: Value::Null,
+            },
+            outcome,
+            started,
+        );
+        result
+    }
+
+    /// [`prepare`] without the read-only refusal (the surface verified the
+    /// caller) and never followed: a one-shot credential must not be resent.
+    /// Redacted commands only target internal credential points — text kind,
+    /// config semantic, and neither readable nor writable through the normal
+    /// surfaces. Anything else is refused, so a redacted order can never
+    /// write a live point of a driver the caller is not talking to.
+    fn prepare_redacted(&self, point: &PointId, value: &Value) -> Result<Prepared, CommandError> {
+        let (device_id, key) = point.split().ok_or(CommandError::UnknownPoint)?;
+        let (device, key, kind, commands, inside) = {
+            let model = self.read();
+            let device = model
+                .devices
+                .get(&device_id)
+                .ok_or(CommandError::UnknownPoint)?;
+            let spec = device.point(key).ok_or(CommandError::UnknownPoint)?;
+            if !matches!(spec.kind, Kind::Text)
+                || !matches!(spec.semantic, Semantic::Config)
+                || spec.access.read
+                || spec.access.write
+            {
+                return Err(CommandError::ReadOnly);
+            }
+            let slot = model
+                .drivers
+                .get(&device.instance)
+                .ok_or(CommandError::DriverUnavailable)?;
+            (
+                Arc::clone(device),
+                spec.key.clone(),
+                spec.kind.clone(),
+                slot.commands.clone(),
+                slot.inside,
+            )
+        };
+        let value = validate(&kind, value)?;
+        Ok(Prepared {
+            point: point.clone(),
+            device,
+            key,
+            value,
+            commands,
+            inside,
+            confirm: false,
+            attachment: None,
+        })
     }
 
     /// What the guard would say, now, about an order on this point from this
@@ -880,9 +1130,7 @@ impl Hub {
             }
             // No value (a toggle): what wants the code each time, whichever
             // way it goes, is held.
-            None if origin != Origin::Automation
-                && self.0.opts.guard.code_each_time_on(point.as_str()) =>
-            {
+            None if origin != Origin::Automation && self.code_each_time_reached(point, None) => {
                 Verdict::Approval(moli_i18n::tr!("serveur.garde.code_chaque_fois"))
             }
             // No value (a toggle): what may open is held, whichever way it goes.
@@ -903,10 +1151,9 @@ impl Hub {
     /// carrying such an order is approved with the code.
     #[must_use]
     pub fn wants_code(&self, point: &PointId, value: Option<&Value>) -> bool {
-        let guard = &self.0.opts.guard;
         match value {
-            Some(value) => guard.code_each_time(point.as_str(), &self.validated(point, value)),
-            None => guard.code_each_time_on(point.as_str()),
+            Some(value) => self.code_each_time_reached(point, Some(&self.validated(point, value))),
+            None => self.code_each_time_reached(point, None),
         }
     }
 
@@ -938,15 +1185,87 @@ impl Hub {
                 name = name
             ));
         }
-        let rooms = point
-            .split()
-            .map(|(device, _)| self.rooms_of(&device))
+        // A value the house marked as a person's only (`protected_points`):
+        // the same, for the outlet behind a computer or a freezer.
+        if agent && self.0.opts.guard.protects_point(point.as_str()) {
+            return Verdict::Approval(moli_i18n::tr!("serveur.garde.point_protege"));
+        }
+        self.room_verdict(point, origin)
+    }
+
+    /// What the guard says about an order on this point from the rooms it
+    /// reaches. A group with a member in no room is held as a device in no
+    /// room would be (`protect_unassigned`): the rooms of its other members
+    /// must not let an order reach that one.
+    fn room_verdict(&self, point: &PointId, origin: Origin) -> Verdict {
+        let device = point.split().map(|(device, _)| device);
+        let rooms = device
+            .as_ref()
+            .map(|device| self.rooms_of(device))
             .unwrap_or_default();
         let rooms: Vec<&str> = rooms.iter().map(String::as_str).collect();
-        self.0
-            .opts
-            .guard
-            .check(&rooms, origin, jiff::Timestamp::now())
+        let guard = &self.0.opts.guard;
+        let verdict = guard.check(&rooms, origin, jiff::Timestamp::now());
+        if verdict == Verdict::Allow
+            && is_agent(origin)
+            && guard.protect_unassigned
+            && device.is_some_and(|device| self.unassigned_member(&device))
+        {
+            return Verdict::Approval(moli_i18n::tr!("serveur.garde.sans_piece_connue"));
+        }
+        verdict
+    }
+
+    /// Whether a voice order is a light switched on or off, that
+    /// `[guard] voice_lights` lets through as the household's. A light is
+    /// known by what it can do (a level, a colour, a white), never by its
+    /// name; only its on/off point, with `true` or `false`. A group counts
+    /// only if no member, however deep, is a lock or a machine at work.
+    /// Protection is not decided here: the household's verdict still holds
+    /// it in a protected room, on a protected device, with `pin`.
+    fn voice_light(&self, point: &PointId, value: &Value) -> bool {
+        if !self.0.opts.guard.voice_lights || !matches!(value, Value::Bool(_)) {
+            return false;
+        }
+        let Some((id, key)) = point.split() else {
+            return false;
+        };
+        let model = self.read();
+        let Some(device) = model.devices.get(&id) else {
+            return false;
+        };
+        let light = device.points.iter().any(|p| {
+            matches!(
+                p.semantic,
+                Semantic::Brightness | Semantic::Color | Semantic::ColorTemp
+            )
+        });
+        if !light
+            || !device
+                .point(key)
+                .is_some_and(|p| p.semantic == Semantic::OnOff)
+        {
+            return false;
+        }
+        let mut pending = vec![&id];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(member) = model.devices.get(id) else {
+                return false;
+            };
+            if member
+                .points
+                .iter()
+                .any(|p| matches!(p.semantic, Semantic::Lock | Semantic::Control))
+            {
+                return false;
+            }
+            pending.extend(&member.members);
+        }
+        true
     }
 
     /// The verdict on this very order: opening a lock, a garage door or a gate is a
@@ -957,7 +1276,7 @@ impl Hub {
         // approved it with the code (`Automations::approve_with_code`). The
         // house's own orders (a scene, a fixture, a driven load) are sent on
         // somebody's behalf, from a gesture that typed no code: held too.
-        if origin != Origin::Automation && self.0.opts.guard.code_each_time(point.as_str(), value) {
+        if origin != Origin::Automation && self.code_each_time_reached(point, Some(value)) {
             return Verdict::Approval(moli_i18n::tr!("serveur.garde.code_chaque_fois"));
         }
         if is_agent(origin) && self.opens(point, value) {
@@ -967,16 +1286,7 @@ impl Hub {
         // voice): no person is needed for the control or the device, but
         // protected rooms and quiet hours still hold.
         if is_agent(origin) && self.0.opts.guard.agents_may(point.as_str(), value) {
-            let rooms = point
-                .split()
-                .map(|(device, _)| self.rooms_of(&device))
-                .unwrap_or_default();
-            let rooms: Vec<&str> = rooms.iter().map(String::as_str).collect();
-            return self
-                .0
-                .opts
-                .guard
-                .check(&rooms, origin, jiff::Timestamp::now());
+            return self.room_verdict(point, origin);
         }
         self.verdict(point, origin)
     }
@@ -1023,6 +1333,17 @@ impl Hub {
             .is_some_and(|p| p.semantic == moli_core::Semantic::Control)
     }
 
+    /// The quiet hours (`[guard.quiet_hours]`) over this device now, as
+    /// the house reads them (`22:00 → 07:00`): for a driver that keeps quiet
+    /// then (an announcement), whoever asked.
+    #[must_use]
+    pub fn quiet_hours_now(&self, device: &DeviceId) -> Option<String> {
+        let quiet = self.0.opts.guard.quiet_hours.as_ref()?;
+        let rooms = self.rooms_of(device);
+        let rooms: Vec<&str> = rooms.iter().map(String::as_str).collect();
+        quiet.now_for(&rooms, jiff::Timestamp::now())
+    }
+
     /// Every room an order on this device reaches: its own (user label and
     /// source system's room) and, for a group, those of each member. All
     /// count for protection.
@@ -1046,6 +1367,57 @@ impl Hub {
         rooms.sort();
         rooms.dedup();
         rooms
+    }
+
+    /// Whether this group has a member in no room (nor any of its own
+    /// members in one): an order to the group reaches a device the house
+    /// put nowhere. `false` for a device without members.
+    #[must_use]
+    pub fn unassigned_member(&self, device: &DeviceId) -> bool {
+        let members = self
+            .read()
+            .devices
+            .get(device)
+            .map(|d| d.members.clone())
+            .unwrap_or_default();
+        members.iter().any(|m| self.rooms_of(m).is_empty())
+    }
+
+    /// The point and, for a group, the same key on each member (however
+    /// deep): what an order on it reaches.
+    fn points_reached(&self, point: &PointId) -> Vec<String> {
+        let mut out = vec![point.as_str().to_owned()];
+        let Some((device, key)) = point.split() else {
+            return out;
+        };
+        let model = self.read();
+        let mut pending = model
+            .devices
+            .get(&device)
+            .map(|d| d.members.clone())
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::from([device]);
+        while let Some(member) = pending.pop() {
+            if !seen.insert(member.clone()) {
+                continue;
+            }
+            out.push(PointId::new(&member, key).as_str().to_owned());
+            if let Some(d) = model.devices.get(&member) {
+                pending.extend(d.members.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Whether an order on this point, or on the same point of a member it
+    /// reaches (a group), wants the code each time (`[guard]
+    /// code_each_time`): with `value`, that value; without, any rule.
+    fn code_each_time_reached(&self, point: &PointId, value: Option<&Value>) -> bool {
+        let guard = &self.0.opts.guard;
+        self.points_reached(point).iter().any(|p| match value {
+            Some(value) => guard.code_each_time(p, value),
+            None => guard.code_each_time_on(p),
+        })
     }
 
     /// Protected rooms that match no device's room: renamed in the source
@@ -1107,6 +1479,39 @@ impl Hub {
             }
         }
         None
+    }
+
+    /// Why an automation may not attach this camera's image to a message:
+    /// the protected room (or device) it is in, unless a person listed it in
+    /// `[guard] notify_images`. Read again when the message leaves.
+    #[must_use]
+    pub fn notify_image_refused(&self, camera: &DeviceId) -> Option<String> {
+        let protection = self
+            .protected_room(camera)
+            .or_else(|| self.protected_device(camera))?;
+        let listed = self
+            .0
+            .opts
+            .guard
+            .notify_images
+            .iter()
+            .any(|c| c == camera.as_str());
+        (!listed).then_some(protection)
+    }
+
+    /// `[guard] notify_images` entries that are no camera the hub knows: a
+    /// typo, a device gone, or something that gives no image.
+    #[must_use]
+    pub fn notify_images_not_cameras(&self) -> Vec<String> {
+        let model = self.read();
+        self.0
+            .opts
+            .guard
+            .notify_images
+            .iter()
+            .filter(|c| !model.snapshots.contains_key(&DeviceId::from(c.as_str())))
+            .cloned()
+            .collect()
     }
 
     /// Protected devices the hub does not know: a typo, or a device gone.
@@ -1178,7 +1583,7 @@ impl Hub {
                 device_name,
                 native_name,
                 rooms,
-                code: self.0.opts.guard.code_each_time(point.as_str(), value),
+                code: self.code_each_time_reached(point, Some(value)),
             });
             let held = Held {
                 request: Arc::clone(&request),
@@ -1253,6 +1658,56 @@ impl Hub {
         if origin != Origin::Ui {
             return Err(ApprovalError::HumanOnly);
         }
+        self.decide_held(id, Some(expected_point), approve, origin, actor, code_typed)
+            .await
+    }
+
+    /// The owner's administration agent (an admin key on MCP) approves or
+    /// denies a held order, by its id: journaled as `Origin::Mcp` with its
+    /// name. It never typed the house's code, so an order that wants it
+    /// each time (`[guard] code_each_time`) stays a person's to approve
+    /// ([`ApprovalError::CodeNeeded`]); denying it is always allowed.
+    ///
+    /// # Errors
+    /// See [`ApprovalError`].
+    ///
+    /// Nor, unless `openings` (`[mcp.admin] openings = true`), an order
+    /// that opens the way into the house ([`ApprovalError::OpeningNeedsPerson`]).
+    pub async fn resolve_approval_as_admin(
+        &self,
+        id: u64,
+        approve: bool,
+        actor: String,
+        openings: bool,
+    ) -> Result<(), ApprovalError> {
+        if approve && !openings {
+            let opens = self
+                .0
+                .approvals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .get(&id)
+                .map(|held| Arc::clone(&held.request));
+            if let Some(request) = opens
+                && self.opens(&request.point, &request.value)
+            {
+                return Err(ApprovalError::OpeningNeedsPerson);
+            }
+        }
+        self.decide_held(id, None, approve, Origin::Mcp, Some(actor), false)
+            .await
+    }
+
+    async fn decide_held(
+        &self,
+        id: u64,
+        expected_point: Option<&PointId>,
+        approve: bool,
+        origin: Origin,
+        actor: Option<String>,
+        code_typed: bool,
+    ) -> Result<(), ApprovalError> {
         let started = Instant::now();
         let request = {
             let mut approvals = self
@@ -1262,7 +1717,7 @@ impl Hub {
                 .unwrap_or_else(PoisonError::into_inner);
             match approvals.pending.get(&id) {
                 None => return Err(ApprovalError::Unknown),
-                Some(held) if &held.request.point != expected_point => {
+                Some(held) if expected_point.is_some_and(|p| &held.request.point != p) => {
                     return Err(ApprovalError::Mismatch);
                 }
                 // Left waiting: the code can still be typed.
@@ -1428,6 +1883,32 @@ impl Hub {
         );
     }
 
+    /// Journals a Matter administration gesture without retaining any code,
+    /// pairing data, or fabric key.
+    pub fn record_matter_admin(
+        &self,
+        node_id: u64,
+        operation: MatterAdminOperation,
+        fabric_index: Option<u8>,
+        fabric: Option<RemovedFabric>,
+        actor: Option<String>,
+        outcome: Outcome,
+    ) {
+        self.record(
+            Origin::Ui,
+            actor,
+            Action::MatterAdmin {
+                node_id: node_id.to_string(),
+                operation,
+                fabric_index,
+                fabric_id: fabric.map(|fabric| format!("0x{:016X}", fabric.fabric_id)),
+                vendor_id: fabric.map(|fabric| fabric.vendor_id),
+            },
+            outcome,
+            Instant::now(),
+        );
+    }
+
     /// Records a persisted visibility edit and tells dashboards to reload the
     /// layout only when it succeeded. No device capability or state changes.
     pub fn record_visibility(
@@ -1449,6 +1930,12 @@ impl Hub {
         if saved {
             self.emit(Event::LayoutChanged {});
         }
+    }
+
+    /// Tells the dashboards to read the layout again (a house-wide display
+    /// choice was saved, such as a brick switched off).
+    pub fn layout_changed(&self) {
+        self.emit(Event::LayoutChanged {});
     }
 
     /// Where `instance` last reached its device.
@@ -1533,6 +2020,31 @@ impl Hub {
         );
     }
 
+    /// Journals a remote connector's event (connector.rs): who, which grant,
+    /// which assistant, never a token.
+    pub fn record_connector(
+        &self,
+        origin: Origin,
+        actor: Option<String>,
+        event: moli_core::ConnectorEvent,
+        grant: Option<String>,
+        client: Option<String>,
+        scope: Option<String>,
+    ) {
+        self.record(
+            origin,
+            actor,
+            Action::Connector {
+                event,
+                grant,
+                client,
+                scope,
+            },
+            Outcome::Ok,
+            Instant::now(),
+        );
+    }
+
     /// Every writable point with this key (`announce`…), without copying
     /// the model: cheap enough for a check run on every automation.
     #[must_use]
@@ -1580,6 +2092,28 @@ impl Hub {
         Some(name)
     }
 
+    /// Lets go of what is only kept for a moment: published media past their
+    /// few minutes, camera images past their freshness. Without it, the last
+    /// announcements and one image per camera stayed in memory for good.
+    pub fn forget_stale_media(&self) {
+        self.0
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (at, _)| at.elapsed() < PUBLISHED_TTL);
+        self.0
+            .images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, slot| match slot.try_lock() {
+                Ok(last) => last
+                    .as_ref()
+                    .is_some_and(|(at, _)| at.elapsed() < IMAGE_FRESH),
+                // Someone is fetching an image right now: theirs to keep.
+                Err(_) => true,
+            });
+    }
+
     /// A media published a few minutes ago, by its name.
     #[must_use]
     pub fn published_media(&self, name: &str) -> Option<crate::media::Image> {
@@ -1624,10 +2158,20 @@ impl Hub {
         actor: Option<String>,
     ) -> Result<Label, LabelError> {
         let started = Instant::now();
+        let begun = self.0.changes.begin(origin, actor.as_deref()).await;
+        let before = self.label_json(device);
         let result = match self.label_verdict(device, &patch, origin) {
             Some(reason) => Err(LabelError::Guarded(reason)),
             None => self.write_label(device, patch).await,
         };
+        if result.is_ok() {
+            let target = crate::changes::Target::Label {
+                device: device.clone(),
+            };
+            self.0
+                .changes
+                .record(&begun, target, before, self.label_json(device));
+        }
         let outcome = match &result {
             Ok(_) => Outcome::Ok,
             Err(e) => Outcome::Err(e.to_string()),
@@ -1662,9 +2206,19 @@ impl Hub {
     ) -> Result<Label, LabelError> {
         let started = Instant::now();
         let renames = matches!(origin, Origin::Ui | Origin::System | Origin::Household);
+        let begun = self.0.changes.begin(origin, actor.as_deref()).await;
+        let before = self.label_json(device);
         let result = self
             .write_point_label(device, key, name, renames || !named_elsewhere, renames)
             .await;
+        if result.is_ok() {
+            let target = crate::changes::Target::Label {
+                device: device.clone(),
+            };
+            self.0
+                .changes
+                .record(&begun, target, before, self.label_json(device));
+        }
         let outcome = match &result {
             Ok(_) => Outcome::Ok,
             Err(e) => Outcome::Err(e.to_string()),
@@ -1681,6 +2235,123 @@ impl Hub {
             started,
         );
         result
+    }
+
+    /// The history of configuration changes and its restore points.
+    #[must_use]
+    pub fn changes(&self) -> &crate::changes::Changes {
+        &self.0.changes
+    }
+
+    /// A device's label as the history keeps it (`null`: none).
+    #[must_use]
+    pub fn label_json(&self, device: &DeviceId) -> serde_json::Value {
+        self.read()
+            .labels
+            .get(device)
+            .and_then(|l| serde_json::to_value(l).ok())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Puts a whole label back (« Défaire »: what the history says it was).
+    /// The caller checked that nobody changed it since. Moving a device out
+    /// of or into a protected room stays a person's, as for any label; the
+    /// rule that an agent never renames does not hold here: the name put
+    /// back is the one that was there.
+    pub async fn restore_label(
+        &self,
+        device: &DeviceId,
+        label: Label,
+        origin: Origin,
+        actor: Option<String>,
+    ) -> Result<Label, LabelError> {
+        let started = Instant::now();
+        let begun = self.0.changes.begin(origin, actor.as_deref()).await;
+        let before = self.label_json(device);
+        let moves = self.read().labels.get(device).and_then(|l| l.room.clone()) != label.room;
+        let guarded = (moves && !matches!(origin, Origin::Ui | Origin::System))
+            .then(|| {
+                let rooms = self.rooms_of(device);
+                let rooms: Vec<&str> = rooms.iter().map(String::as_str).collect();
+                self.0.opts.guard.room_change_needs_human(&rooms)
+            })
+            .flatten();
+        let result = match guarded {
+            Some(why) => Err(LabelError::Guarded(moli_i18n::tr!(
+                "serveur.garde.changer_piece_humain",
+                why = why
+            ))),
+            None => self.write_whole_label(device, label).await,
+        };
+        if result.is_ok() {
+            let target = crate::changes::Target::Label {
+                device: device.clone(),
+            };
+            self.0
+                .changes
+                .record(&begun, target, before, self.label_json(device));
+        }
+        let outcome = match &result {
+            Ok(_) => Outcome::Ok,
+            Err(e) => Outcome::Err(e.to_string()),
+        };
+        let written = result.as_ref().ok().cloned().unwrap_or_default();
+        self.record(
+            origin,
+            actor,
+            Action::Label {
+                device: device.clone(),
+                label: written,
+            },
+            outcome,
+            started,
+        );
+        result
+    }
+
+    async fn write_whole_label(
+        &self,
+        device: &DeviceId,
+        label: Label,
+    ) -> Result<Label, LabelError> {
+        let _guard = self.0.label_write.lock().await;
+        let mut next = {
+            let model = self.read();
+            if !model.devices.contains_key(device) {
+                return Err(LabelError::UnknownDevice);
+            }
+            model.labels.clone()
+        };
+        let label = Label {
+            name: label
+                .name
+                .map(|n| clean_label(&n))
+                .filter(|n| !n.is_empty()),
+            room: label
+                .room
+                .map(|r| clean_label(&r))
+                .filter(|r| !r.is_empty()),
+            points: label
+                .points
+                .into_iter()
+                .map(|(k, v)| (k, clean_label(&v)))
+                .filter(|(_, v)| !v.is_empty())
+                .collect(),
+        };
+        if label.is_empty() {
+            next.remove(device);
+        } else {
+            next.insert(device.clone(), label.clone());
+        }
+        if let Some(path) = &self.0.opts.labels_path {
+            labels::save(path, &next).await?;
+        }
+        self.write().labels = next;
+        self.emit(Event::LabelChanged {
+            device: device.clone(),
+            label: label.clone(),
+        });
+        Ok(label)
     }
 
     /// `may_name`: the caller may name a point that has no name yet;
@@ -1836,6 +2507,7 @@ impl Hub {
             commands,
             inside,
             confirm,
+            attachment: None,
         })
     }
 
@@ -1858,13 +2530,38 @@ impl Hub {
             since: now_ms(),
             events: self.subscribe(),
         });
+        let point = prepared.point.clone();
         let sent = self.send(prepared, origin).await;
         if let Some(watch) = follow
             && sent.as_ref().err().is_none_or(transient)
         {
             self.follow(watch, origin, actor.cloned());
         }
+        // An impulse its driver confirmed is an event of its own (#430):
+        // never one held, refused, late or failed (those return before or
+        // answer an error).
+        if sent.is_ok() && self.is_impulse(&point) {
+            self.emit(Event::Pulsed {
+                point,
+                ts: now_ms(),
+                origin,
+                actor: actor.cloned(),
+            });
+        }
         sent
+    }
+
+    /// Whether `point` is an impulse, by its spec on the server (never by
+    /// the value an order carries).
+    fn is_impulse(&self, point: &PointId) -> bool {
+        let Some((device, key)) = point.split() else {
+            return false;
+        };
+        self.read()
+            .devices
+            .get(&device)
+            .and_then(|d| d.point(key))
+            .is_some_and(moli_core::PointSpec::is_impulse)
     }
 
     /// Numbers a new order on `point`: the orders before it stop being followed.
@@ -1894,7 +2591,7 @@ impl Hub {
             let (point, wanted) = (watch.point.clone(), watch.wanted.clone());
             let action = Action::Command {
                 point: point.clone(),
-                value: wanted.clone(),
+                value: journaled(&point, wanted.clone()),
             };
             for send in 2..=MAX_SENDS {
                 if hub.settled(&mut watch).await
@@ -1961,8 +2658,18 @@ impl Hub {
     async fn send(&self, prepared: Prepared, origin: Origin) -> Result<(), CommandError> {
         // Every order ends here, approved ones too: a mirror stops them all,
         // but those that change nothing outside Moli (it runs them in the
-        // shadow of the real house).
-        if self.0.opts.mirror && !prepared.inside {
+        // shadow of the real house), and connecting an account (`sign_in`:
+        // Moli signs in to a cloud, no device of the house moves).
+        if self.0.opts.mirror
+            && !prepared.inside
+            && &*prepared.key != SIGN_IN
+            && !self
+                .0
+                .opts
+                .mirror_except
+                .iter()
+                .any(|d| d == prepared.device.id.as_str())
+        {
             return Err(CommandError::Mirror);
         }
         let Prepared {
@@ -1973,6 +2680,7 @@ impl Hub {
             commands,
             inside: _,
             confirm: _,
+            attachment,
         } = prepared;
         let (reply, answer) = oneshot::channel();
         commands
@@ -1982,6 +2690,7 @@ impl Hub {
                 key,
                 value,
                 origin,
+                attachment,
                 deadline: Instant::now() + self.0.opts.command_timeout,
                 reply,
             })
@@ -2059,6 +2768,23 @@ impl Hub {
     pub async fn store_core_secret(&self, name: &str, value: &str) -> std::io::Result<()> {
         self.store_secret(&InstanceId::from(CORE_NAMESPACE), name, value)
             .await
+    }
+
+    /// The hub's own secrets whose names start with `prefix`, names without
+    /// the namespace, read from the vault file now: the CLI, another
+    /// process, may have added or removed one since this hub started (a
+    /// revoked key must stop working at once). Blocking: call it off the
+    /// async workers. Empty without a vault.
+    pub fn core_secrets_now(&self, prefix: &str) -> std::io::Result<Vec<(String, String)>> {
+        let Some(store) = &self.0.secrets else {
+            return Ok(vec![]);
+        };
+        let namespace = format!("{CORE_NAMESPACE}/");
+        Ok(store
+            .on_disk(&format!("{namespace}{prefix}"))?
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.strip_prefix(&namespace)?.to_owned(), value)))
+            .collect())
     }
 
     /// Forgets a secret of the hub itself; `true` if it existed.
@@ -2667,6 +3393,70 @@ impl Hub {
         self.read().reviews.get(device).cloned()
     }
 
+    pub(crate) fn provide_pairing(
+        &self,
+        instance: &InstanceId,
+        pairing: &Arc<dyn crate::pairing::Pairing>,
+    ) {
+        let mut model = self.write();
+        model
+            .pairings
+            .retain(|(id, held)| id != instance && held.strong_count() > 0);
+        model
+            .pairings
+            .push((instance.clone(), Arc::downgrade(pairing)));
+    }
+
+    /// A running driver of `kind` that pairs new devices: the one of
+    /// `instance` when given, otherwise the first one running.
+    #[must_use]
+    pub fn pairing(
+        &self,
+        kind: &str,
+        instance: Option<&InstanceId>,
+    ) -> Option<(InstanceId, Arc<dyn crate::pairing::Pairing>)> {
+        let model = self.read();
+        model.pairings.iter().find_map(|(id, held)| {
+            let running = model.drivers.get(id)?;
+            if running.kind != kind || instance.is_some_and(|wanted| wanted != id) {
+                return None;
+            }
+            Some((id.clone(), held.upgrade()?))
+        })
+    }
+
+    pub(crate) fn provide_matter_admin(
+        &self,
+        instance: &InstanceId,
+        admin: &Arc<dyn crate::matter_admin::MatterAdmin>,
+    ) {
+        let mut model = self.write();
+        model
+            .matter_admins
+            .retain(|(id, held)| id != instance && held.strong_count() > 0);
+        model
+            .matter_admins
+            .push((instance.clone(), Arc::downgrade(admin)));
+    }
+
+    /// A running driver of `kind` that administers its devices: the one of
+    /// `instance` when given, otherwise the first one running.
+    #[must_use]
+    pub fn matter_admin(
+        &self,
+        kind: &str,
+        instance: Option<&InstanceId>,
+    ) -> Option<(InstanceId, Arc<dyn crate::matter_admin::MatterAdmin>)> {
+        let model = self.read();
+        model.matter_admins.iter().find_map(|(id, held)| {
+            let running = model.drivers.get(id)?;
+            if running.kind != kind || instance.is_some_and(|wanted| wanted != id) {
+                return None;
+            }
+            Some((id.clone(), held.upgrade()?))
+        })
+    }
+
     pub(crate) fn provide_live(
         &self,
         device: &DeviceId,
@@ -2794,8 +3584,14 @@ impl Hub {
         if let Some(room) = guard.protected(&rooms) {
             return Some(room.to_owned());
         }
-        (guard.protect_unassigned && rooms.is_empty())
+        (guard.protect_unassigned && (rooms.is_empty() || self.unassigned_member(device)))
             .then(|| moli_i18n::tr!("serveur.garde.appareil_sans_piece"))
+    }
+
+    /// Whether the device answers, as its driver last said (`None`: it never said).
+    #[must_use]
+    pub fn online(&self, device: &DeviceId) -> Option<bool> {
+        self.read().availability.get(device).copied()
     }
 
     pub(crate) fn device_ids_of(&self, instance: &InstanceId) -> Vec<DeviceId> {
@@ -2969,6 +3765,11 @@ impl Hub {
     /// A message for the people at home, shown by the dashboards.
     pub fn notice(&self, notice: moli_core::Notice) {
         self.emit(Event::Notice { notice });
+    }
+
+    /// The pantry (« Le Cellier ») changed: the dashboards re-read it.
+    pub fn pantry_changed(&self) {
+        self.emit(Event::PantryChanged);
     }
 
     // ---- internals -----------------------------------------------------------

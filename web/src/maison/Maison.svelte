@@ -5,14 +5,19 @@
   import { flip } from 'svelte/animate';
   import { scale } from 'svelte/transition';
   import { home, hub, start, value, readPref, savePref, watches, hidden, reloadLayout, deviceKind } from './lib/home.svelte.js';
-  import { t } from '../lib/i18n.svelte.js';
+  import { personOf, aheadFor, mayGreet, spoken, join } from './lib/greeting.js';
+  import { asAgenda } from './lib/famille.js';
+  import { famille, loadFamille } from './lib/famille.svelte.js';
+  import { t, locale, i18n } from '../lib/i18n.svelte.js';
   import Icon from './ui/Icon.svelte';
   import PinSheet from './ui/PinSheet.svelte';
   import ThemeSheet from './ui/ThemeSheet.svelte';
+  import AlarmPopup from './ui/AlarmPopup.svelte';
   import Correct from './moli/Correct.svelte';
   import Setup from './ui/Setup.svelte';
   import Login from './ui/Login.svelte';
   import Accueil from './pages/Accueil.svelte';
+  import MonEcran from './pages/MonEcran.svelte';
   import Salon from './pages/Salon.svelte';
   import Pieces from './pages/Pieces.svelte';
   import Plan from './pages/Plan.svelte';
@@ -20,6 +25,7 @@
   import Alarme from './pages/Alarme.svelte';
   import { isAlarm } from './lib/alarm.js';
   import Energie from './pages/Energie.svelte';
+  import Tableau from './pages/Tableau.svelte';
   import Impression from './pages/Impression.svelte';
   import Pac from './pages/Pac.svelte';
   import Dehors from './pages/Dehors.svelte';
@@ -29,15 +35,23 @@
   import Automatismes from './pages/Automatismes.svelte';
   import Systeme from './pages/Systeme.svelte';
   import Parler from './pages/Parler.svelte';
-  import Orb from './moli/Orb.svelte';
+  import Mascot from './moli/Mascot.svelte';
   import { moli } from './lib/moli.svelte.js';
+  import { cellier, probeCellier } from './lib/cellier.svelte.js';
   import { airzonePresent } from './lib/airzone.js';
-  import { printersPresent, camerasUseful, readHidden, toggleHidden, menuTabs } from './lib/tabs.js';
+  import { somfyPresent } from './lib/somfy-cloud.js';
+  import { printersPresent, camerasUseful, speakersPresent, salonUseful, outdoorUseful, readHidden, toggleHidden, menuTabs } from './lib/tabs.js';
+  import { withBricks, brickOf, brickOn } from './lib/bricks.js';
+  import { personHome, personTabs, shownPerson } from './lib/person-home.js';
+  import { energy, refresh as readEnergy } from './lib/energy-live.svelte.js';
   import { mapUseful } from './lib/map-tab.js';
   import { isValve } from './lib/capabilities.js';
   import { scheduleSpec } from './lib/schedule.js';
   import { themeList, pickTheme, applyTheme } from './lib/themes.js';
   import { readSaved, menuSettings, orderTabs, moveTab } from './lib/menu.js';
+  import { calendarPresent } from './lib/calendars.js';
+  import { homeFromQuery, IDLE_CHOICES, readIdle, idleDue, homeAt, sleepDue, anyTrue } from './lib/screen-home.js';
+  import CameraTile from './ui/CameraTile.svelte';
 
   let { route } = $props();
   $effect(() => {
@@ -55,39 +69,73 @@
     return () => clearTimeout(timer);
   });
 
-  // `label` is a catalogue key, said where it is shown; Moli is a name.
+  // `label` is a catalogue key, said where it is shown (the assistant's: its name).
   const NAV = [
     { path: '', label: 'commun.nav.accueil', icon: 'home' },
-    { path: 'moli', name: 'Moli', orb: true },
-    { path: 'salon', label: 'commun.nav.salon', icon: 'remote' },
+    { path: 'moli', label: 'commun.nav.assistant', orb: true },
+    // The remote needs a television or a speaker chosen for the living room.
+    { path: 'salon', label: 'commun.nav.salon', icon: 'remote', shown: () => salonUseful(home.config) },
     { path: 'pieces', label: 'commun.nav.pieces', icon: 'light-group' },
-    { path: 'somfy', label: 'systeme.somfy.page_title', icon: 'shutter', shown: () => hub.drivers.some(d => d.integration === 'overkiz') },
+    // The family's days, with a `calendar` driver (the wall's page).
+    { path: 'calendrier', label: 'commun.nav.calendrier', icon: 'calendar', shown: () => calendarPresent(hub.drivers) },
+    { path: 'somfy', label: 'systeme.somfy.page_title', icon: 'shutter', shown: () => somfyPresent(hub.drivers) },
     { path: 'airzone', label: 'airzone_ui.title', icon: 'air-conditioner', shown: () => airzonePresent(hub.drivers) },
+    // Chores, routines, meals, rewards, countdowns (the wall's other page).
+    { path: 'famille', label: 'commun.nav.famille', icon: 'famille' },
     { path: 'plan', label: 'commun.nav.plan', icon: 'home-roof' },
     // Where people are needs their phones: no phone and nobody located, no empty map.
     { path: 'carte', label: 'commun.nav.carte', icon: 'map', shown: () => mapUseful(hub.drivers, hub.devices) },
     // A camera, or something for the Sécurité card that lives on the same page.
     { path: 'cameras', label: 'commun.nav.cameras', icon: 'cctv', shown: () => camerasUseful(hub.devices, hub.drivers, home.config) },
     { path: 'alarme', label: 'commun.nav.alarme', icon: 'shield', shown: () => Object.values(hub.devices).some(isAlarm) },
-    { path: 'parler', label: 'commun.nav.parler', icon: 'talk' },
-    { path: 'energie', label: 'commun.nav.energie', icon: 'bolt' },
+    { path: 'parler', label: 'commun.nav.parler', icon: 'talk', shown: () => speakersPresent(hub.devices) },
+    // No meter configured (the API answers 404): no empty page.
+    { path: 'energie', label: 'commun.nav.energie', icon: 'bolt', shown: () => !energy.missing },
+    // The house at a glance (the TV's dashboard), for the wall in the day.
+    { path: 'tableau', label: 'commun.nav.tableau', icon: 'tablet-dashboard' },
     { path: 'pac', label: 'commun.nav.pac', icon: 'fire', shown: () => !!home.config?.heatpump?.device },
-    { path: 'chauffage', label: 'commun.nav.chauffage', icon: 'fire', shown: () => Object.values(hub.devices).some((d) => deviceKind(d) === 'heating' || (isValve(d) && scheduleSpec(d))) },
+    { path: 'chauffage', label: 'commun.nav.chauffage', icon: 'fire', shown: () => Object.values(hub.devices).some((d) => ['heating', 'source'].includes(deviceKind(d)) || (isValve(d) && scheduleSpec(d))) },
     { path: 'impression', label: 'commun.nav.impression', icon: 'printer3d', shown: () => printersPresent(hub.devices) },
-    { path: 'dehors', label: 'commun.nav.dehors', icon: 'flower-outline' },
+    { path: 'dehors', label: 'commun.nav.dehors', icon: 'flower-outline', shown: () => outdoorUseful(hub.devices, home.config) },
+    // Only in a house with `[pantry]`, for its household (never a guest).
+    { path: 'cellier', label: 'commun.nav.cellier', icon: 'basket', shown: () => cellier.present === true },
     { path: 'automatismes', label: 'commun.nav.automatismes', icon: 'robot' },
     { path: 'infra', label: 'commun.nav.infra', icon: 'server' },
     // Only when something is watched: a house with nothing to watch sees no empty page.
     { path: 'parc', label: 'commun.nav.parc', icon: 'package', shown: () => Object.values(hub.devices).some((d) => !hidden(d.id) && watches(d)) },
   ];
-  // The tabs the house has something for; the menu keeps those this screen did not turn off.
-  const available = $derived(NAV.filter((item) => !item.shown || item.shown()));
+  // The tabs the house has something for and whose brick is on (home.json
+  // `bricks.off`, for every screen); the menu keeps those this screen did not turn off.
+  const present = $derived(NAV.filter((item) => !item.shown || item.shown()));
+  const available = $derived(withBricks(present, home.config));
+  // For the settings' bricks: which pages have something to show now.
+  $effect(() => {
+    home.present = present.map((item) => item.path);
+  });
+  const assistantOn = $derived(available.some((item) => item.path === 'moli'));
   let hiddenTabs = $state(readHidden(readPref('maison-onglets', null)));
   // Where the menu sits, its shape and its order: this screen's, else the house's (home.json `menu`).
   let menuSaved = $state(readSaved(readPref('maison-menu', null)));
   const menu = $derived(menuSettings(menuSaved, home.config?.menu));
   const ordered = $derived(orderTabs(available, menu.order));
-  const nav = $derived(menuTabs(ordered, hiddenTabs));
+  // A person with their own Accueil (home.json `people`): its page and its short
+  // menu; the whole house, with its whole menu, stays one link away (`#/accueil`).
+  const me = $derived(hub.session?.person);
+  const mine = $derived(me ? personHome(home.config, me.id) : null);
+  const shown = $derived(shownPerson(home.config, route, me?.id));
+  const nav = $derived(personTabs(available, mine, page) ?? menuTabs(ordered, hiddenTabs));
+  // This screen showed someone's page last time: wait for the layout and the
+  // session rather than flash the house's Accueil first (never for long).
+  let expected = $state(!!readPref('maison-ecran-personnel', ''));
+  $effect(() => {
+    if (mine) savePref('maison-ecran-personnel', mine.id);
+    else if (expected && home.config && me !== undefined) savePref('maison-ecran-personnel', '');
+  });
+  onMount(() => {
+    const timer = setTimeout(() => (expected = false), 2500);
+    return () => clearTimeout(timer);
+  });
+  const waiting = $derived(page === '' && expected && !shown && (!home.config || me === undefined));
   let themeOpen = $state(false);
 
   function setMenu(change) {
@@ -105,6 +153,138 @@
     menuSaved = rest;
     savePref('maison-menu', JSON.stringify(menuSaved));
   }
+
+  // This screen's own home page (the wall shows the calendar), and how long
+  // it may be left elsewhere before coming back to it. Kept by the screen;
+  // the address sets them (`?accueil=calendrier&retour=5`, the wall's).
+  // The home may change with the hour (`calendrier,10h:energie`).
+  let homeText = $state(readPref('maison-accueil', ''));
+  let homeIdle = $state(readIdle(readPref('maison-accueil-retour', '0')));
+  let clock = $state(new Date());
+  const homePage = $derived(homeAt(homeText, clock));
+
+  function setHome(page, idle) {
+    homeText = page;
+    homeIdle = idle;
+    savePref('maison-accueil', page);
+    savePref('maison-accueil-retour', String(idle));
+  }
+
+  // Sleep: a black page when nobody is in the room (the wall screen; its Pi
+  // lowers the backlight too), back at the first presence or touch.
+  let sleepAfter = $state(readIdle(readPref('maison-veille', '0')));
+  let presencePoints = $state(readPref('maison-presence', ''));
+  let wakePoints = $state(readPref('maison-reveil', ''));
+  let asleep = $state(false);
+  // Keeps it awake: anyone seen by any of them. Wakes it: those asked (a
+  // camera's person rather than any movement), else the same.
+  const someoneHere = $derived(anyTrue(presencePoints, hub.devices));
+  const waking = $derived(anyTrue(wakePoints || presencePoints, hub.devices));
+
+  // The doorbell, shown big when someone rings or stands at the door, for
+  // a minute after.
+  let doorbell = $state(readPref('maison-sonnette', ''));
+  let doorOpen = $state(false);
+  let doorTimer;
+  const ringing = $derived(!!doorbell && anyTrue(`${doorbell}/doorbell,${doorbell}/person`, hub.devices));
+  $effect(() => {
+    if (!ringing) return;
+    doorOpen = true;
+    wake();
+    clearTimeout(doorTimer);
+    return () => (doorTimer = setTimeout(() => (doorOpen = false), 60_000));
+  });
+
+  // The greeting: the camera beside the screen recognises someone (a face
+  // point, `?salut=frigate:salon/face`) and the mascot says what is ahead for
+  // them today, once a day, only when there is something (greeting.js).
+  let greetPoint = $state(readPref('maison-salut', ''));
+  let greeting = $state(null);
+  let greetTimer;
+  let heard = Date.now();
+  $effect(() => {
+    if (!greetPoint) return;
+    const ts = hub.changed[greetPoint];
+    const at = greetPoint.lastIndexOf('/');
+    const name = value(greetPoint.slice(0, at), greetPoint.slice(at + 1));
+    if (!ts || ts <= heard || typeof name !== 'string') return;
+    heard = ts;
+    greet(name);
+  });
+  async function greet(name) {
+    try {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const day = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+      const [agenda] = await Promise.all([fetch(`/api/agenda?from=${day}&days=1`).then((r) => (r.ok ? r.json() : null)), famille.loaded ? null : loadFamille()]);
+      const calendars = agenda?.calendars ?? [];
+      const person = personOf(name, calendars);
+      let said = {};
+      try {
+        said = JSON.parse(readPref('maison-salut-dit', '{}')) ?? {};
+      } catch {
+        /* a memory gone bad: start again */
+      }
+      if (!person || !mayGreet(person, said, now)) return;
+      const ahead = aheadFor(person, calendars, [...(agenda?.events ?? []), ...asAgenda(famille.book?.events, calendars)], now);
+      if (!ahead.length) return;
+      savePref('maison-salut-dit', JSON.stringify(spoken(person, said, now)));
+      greeting = join(greeting, person, ahead);
+      wake();
+      clearTimeout(greetTimer);
+      greetTimer = setTimeout(() => (greeting = null), 40_000);
+    } catch {
+      /* no greeting this time */
+    }
+  }
+  const names = (list) => new Intl.ListFormat(locale(), { type: 'conjunction' }).format(list);
+  const hourText = (hm) => {
+    const [h, m] = hm.split(':').map(Number);
+    return new Date(2000, 0, 1, h, m).toLocaleTimeString(locale(), { hour: 'numeric', minute: '2-digit' });
+  };
+
+  onMount(() => {
+    const asked = homeFromQuery(location.search);
+    if (asked) setHome(asked.page ?? homeText, asked.idle ?? homeIdle);
+    if (asked?.sleep !== undefined) savePref('maison-veille', String((sleepAfter = asked.sleep)));
+    if (asked?.presence !== undefined) savePref('maison-presence', (presencePoints = asked.presence));
+    if (asked?.wake !== undefined) savePref('maison-reveil', (wakePoints = asked.wake));
+    if (asked?.door !== undefined) savePref('maison-sonnette', (doorbell = asked.door));
+    if (asked?.photos !== undefined) savePref('maison-photos', asked.photos);
+    if (asked?.greet !== undefined) savePref('maison-salut', (greetPoint = asked.greet));
+    // Opened on the house's home: this screen's own instead. Only when the
+    // page opens: the menu's « Accueil » still leads to the house's.
+    if (homePage && /^#?\/?$/.test(location.hash)) location.replace(`#/${homePage}`);
+    let touched = Date.now();
+    let seen = Date.now();
+    const touch = () => (touched = Date.now());
+    addEventListener('pointerdown', touch, { passive: true });
+    addEventListener('keydown', touch);
+    const check = () => {
+      clock = new Date();
+      const now = Date.now();
+      if (someoneHere) seen = now;
+      const busy = moliOpen || themeOpen || home.held || document.querySelector('[data-unsaved]');
+      if (idleDue({ idle: homeIdle, touched, now, route, home: homePage, busy })) {
+        touched = now;
+        location.hash = `#/${homePage}`;
+      }
+      if (!asleep && sleepDue({ sleep: sleepAfter, seen, touched, now, present: someoneHere || doorOpen, busy })) asleep = true;
+    };
+    wake = () => {
+      seen = Date.now();
+      if (!asleep) return;
+      asleep = false;
+      // Woken after a while: on this hour's home, not where it was left.
+      if (homeIdle && homePage !== route.split('/')[0]) location.hash = `#/${homePage}`;
+    };
+    const every = setInterval(check, 15_000);
+    return () => {
+      clearInterval(every);
+      removeEventListener('pointerdown', touch);
+      removeEventListener('keydown', touch);
+    };
+  });
 
   function toggleTab(path, on) {
     hiddenTabs = toggleHidden(hiddenTabs, path, on);
@@ -158,8 +338,16 @@
   let moliOpen = $state(false);
   let prefersDark = $state(false);
 
+  let wake = () => {};
+  $effect(() => {
+    if (waking) wake();
+  });
+
   onMount(() => {
     start();
+    probeCellier();
+    // Once: whether the house has meters, for the Énergie tab.
+    readEnergy();
     const media = matchMedia('(prefers-color-scheme: dark)');
     prefersDark = media.matches;
     const update = (e) => (prefersDark = e.matches);
@@ -211,6 +399,12 @@
   }
 
   const page = $derived(route.split('/')[0] ?? '');
+  // A page whose brick was switched off (an old link, another screen's
+  // choice): back home rather than a page the house turned away.
+  $effect(() => {
+    const brick = brickOf(page);
+    if (brick && !brickOn(brick, home.config)) location.hash = '#/';
+  });
 </script>
 
 <div class="maison" data-theme={theme} data-menu={menu.position} data-shape={menu.shape} style={look.style || undefined}>
@@ -236,12 +430,12 @@
         <li animate:flip={{ duration: 320, easing: (x) => 1 - Math.pow(1 - x, 4) }} in:scale={{ start: 0.6, duration: 280 }}>
           <a
             href="#/{item.path}"
-            class:active={page === item.path}
+            class:active={page === item.path || (page === 'accueil' && item.path === '')}
             aria-current={page === item.path ? 'page' : undefined}
             title={menu.shape === 'compact' ? (item.name ?? t(item.label)) : undefined}
           >
             <span class="glyph">
-              {#if item.orb}<Orb size={22} state={moli.busy ? 'thinking' : 'idle'} />{:else}<Icon name={item.icon} size={24} />{/if}
+              {#if item.orb}<Mascot size={22} state={moli.busy ? 'thinking' : 'idle'} />{:else}<Icon name={item.icon} size={24} />{/if}
             </span>
             <span class="label">{item.name ?? t(item.label)}</span>
           </a>
@@ -266,7 +460,7 @@
     </div>
   </nav>
 
-  <main class="content">
+  <main class="content" class:wide={page === 'calendrier' || page === 'famille' || page === 'tableau'}>
     {#key page}<div class="page-in">
     {#if page === 'salon'}
       <Salon />
@@ -276,6 +470,11 @@
       {#await import('./pages/Airzone.svelte') then { default: Airzone }}<Airzone {route} />{/await}
     {:else if page === 'plan'}
       <Plan />
+    {:else if page === 'calendrier'}
+      <!-- The family's days (the wall's page): loaded only when visited. -->
+      {#await import('./pages/Calendrier.svelte') then { default: Calendrier }}<Calendrier />{/await}
+    {:else if page === 'famille'}
+      {#await import('./pages/Famille.svelte') then { default: Famille }}<Famille />{/await}
     {:else if page === 'carte'}
       <!-- The map (Leaflet): loaded only when visited. -->
       {#await import('./pages/Carte.svelte') then { default: Carte }}<Carte />{/await}
@@ -290,10 +489,15 @@
       <Energie />
     {:else if page === 'pac'}
       <Pac />
+    {:else if page === 'tableau'}
+      <Tableau />
     {:else if page === 'impression'}
       <Impression />
     {:else if page === 'dehors'}
       <Dehors />
+    {:else if page === 'cellier'}
+      <!-- The pantry: loaded only when visited. -->
+      {#await import('./pages/Cellier.svelte') then { default: Cellier }}<Cellier {route} />{/await}
     {:else if page === 'chauffage'}
       <Chauffage />
     {:else if page === 'moli'}
@@ -306,6 +510,12 @@
       {#await import('./pages/Somfy.svelte') then { default: Somfy }}<Somfy />{/await}
     {:else if page === 'systeme'}
       <Systeme />
+    {:else if page === 'ajouter' && route.startsWith('ajouter/matter/gestion')}
+      <!-- Administering Matter devices: loaded only when visited. -->
+      {#await import('./pages/GererMatter.svelte') then { default: GererMatter }}<GererMatter />{/await}
+    {:else if page === 'ajouter' && route.startsWith('ajouter/matter')}
+      <!-- Adding a Matter device by its code: loaded only when visited. -->
+      {#await import('./pages/AjouterMatter.svelte') then { default: AjouterMatter }}<AjouterMatter />{/await}
     {:else if page === 'ajouter'}
       <!-- Adding a device by its address: loaded only when visited. -->
       {#await import('./pages/Ajouter.svelte') then { default: Ajouter }}<Ajouter />{/await}
@@ -315,29 +525,35 @@
     {:else if page === 'atelier'}
       <!-- Every device, raw (owners): loaded only when visited. -->
       {#await import('../Atelier.svelte') then { default: Atelier }}<Atelier />{/await}
+    {:else if page === 'historique'}
+      <!-- What the assistants changed, and « Défaire »: loaded only when visited. -->
+      {#await import('./pages/Historique.svelte') then { default: Historique }}<Historique />{/await}
     {:else if page === 'parc'}
       <!-- What the house watches beyond itself: loaded only when visited. -->
       {#await import('./pages/Parc.svelte') then { default: Parc }}<Parc />{/await}
-    {:else}
+    {:else if shown}
+      <MonEcran mine={shown} name={shown.name ?? (shown.id === me?.id ? me.name : null)} />
+    {:else if !waiting}
       <Accueil />
     {/if}
     </div>{/key}
-    <!-- On a phone the rail's foot is hidden: the same three, at the bottom. -->
-    <footer class="phone-foot">
+    <!-- On a phone the rail's foot is hidden: the same three, at the bottom
+         (not under a person's own page: the whole house has them). -->
+    {#if !shown}<footer class="phone-foot">
       <a href="#/systeme"><Icon name="branch" size={16} />{t('commun.nav.comment_ca_marche')}</a>
       {#if hub.session.atelier !== false}<a href="#/atelier"><Icon name="atelier" size={16} />{t('commun.nav.atelier')}</a>{/if}
       <button onclick={() => (themeOpen = true)} aria-haspopup="dialog"><Icon name="palette" size={16} />{t('commun.theme_sheet.pied')}</button>
-    </footer>
+    </footer>{/if}
   </main>
 
-  {#if page !== 'moli'}
+  {#if page !== 'moli' && assistantOn}
     <button class="orb" onclick={() => (moliOpen = true)} aria-label={t('commun.demander_moli')}>
-      <Orb size={38} state={moli.busy ? 'thinking' : 'idle'} />
+      <Mascot size={38} state={moli.busy ? 'thinking' : 'idle'} />
       <span class="orb-text">{t('commun.demander_moli')}</span>
     </button>
   {/if}
 
-  {#if moliOpen}
+  {#if moliOpen && assistantOn}
     <MoliSheet onclose={() => (moliOpen = false)} />
   {/if}
 
@@ -362,9 +578,15 @@
       problems={[...(themes.problems[worn.id] ?? []), ...look.problems]}
       onpalette={setPalette}
       ontoggle={toggleTab}
+      {homePage}
+      {homeIdle}
+      idleChoices={IDLE_CHOICES}
+      onhome={setHome}
       onclose={() => (themeOpen = false)}
     />
   {/if}
+  <!-- The alarm went off: its camera live and what to do (home.json alarm_popup). -->
+  <AlarmPopup />
 
   {#if home.held}
     <PinSheet />
@@ -379,6 +601,33 @@
     <Setup onlater={() => (home.setupLater = true)} />
   {/if}
 
+  {#if doorOpen && doorbell}
+    <div class="door" role="dialog" aria-modal="true" aria-label={t('maison.accueil.sonnette')}>
+      <div class="doorbar">
+        <h2>{t('maison.accueil.sonnette')}</h2>
+        <button class="close" onclick={() => (clearTimeout(doorTimer), (doorOpen = false))} aria-label={t('commun.fermer')}><Icon name="close" size={26} /></button>
+      </div>
+      <CameraTile id={doorbell} name={t('maison.accueil.sonnette')} refresh={1} big />
+    </div>
+  {/if}
+
+  {#if greeting}
+    <button class="greeting" onclick={() => (clearTimeout(greetTimer), (greeting = null))} aria-live="polite">
+      <span class="bubble">
+        <b>{t('maison.salut.coucou', { names: names(greeting.names) })}</b>
+        {#each greeting.items as item (item.name + item.time)}
+          <span>{item.time ? t('maison.salut.a', { name: item.name, time: hourText(item.time) }) : t('maison.salut.aujourdhui', { name: item.name })}</span>
+        {/each}
+      </span>
+      <Mascot size={84} state="idle" />
+    </button>
+  {/if}
+
+  {#if asleep}
+    <!-- Asleep: black, and a touch wakes it (the touch does nothing else). -->
+    <button class="asleep" aria-label={t('commun.reveiller')} onpointerdown={(e) => (e.preventDefault(), wake())} onclick={() => wake()}></button>
+  {/if}
+
   {#if offline}
     <div class="offline" role="status"><Icon name="offline" size={16} />{t('commun.hors_ligne')}</div>
   {/if}
@@ -388,7 +637,7 @@
       <div class="notice">
         <span class="bell"><Icon name="bell" size={18} /></span>
         <div>
-          <b>{n.title ?? n.from ?? 'Moli'}</b>
+          <b>{n.title ?? n.from ?? i18n.assistant}</b>
           <p>{n.message}</p>
           {#if n.title && n.from}<small>{n.from}</small>{/if}
         </div>
@@ -430,6 +679,8 @@
     display: block;
   }
 
+  /* More pages than the screen is tall (a 1080p wall screen): the list
+     scrolls on its own, by touch too, without moving the page. */
   .rail ul {
     position: relative;
     list-style: none;
@@ -444,6 +695,7 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    touch-action: pan-y;
     scrollbar-width: none;
     mask-image: linear-gradient(transparent, #000 8px, #000 calc(100% - 18px), transparent);
   }
@@ -742,6 +994,13 @@
     padding: 8px 0;
   }
 
+  /* The calendar fills a wall screen, whatever its width. */
+  /* The calendar fills the screen: no room kept below for scrolling. */
+  .content.wide {
+    max-width: none;
+    padding-bottom: 24px;
+  }
+
   .content {
     padding: 28px 36px 120px 8px;
     max-width: 1440px;
@@ -919,6 +1178,7 @@
       overflow-x: auto;
       overflow-y: hidden;
       overscroll-behavior-x: contain;
+      touch-action: pan-x;
       scrollbar-width: none;
       justify-content: safe center;
       padding: 0;
@@ -1018,5 +1278,98 @@
       bottom: calc(160px + env(safe-area-inset-bottom));
       width: calc(100% - 32px);
     }
+  }
+  .asleep {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    border: 0;
+    background: #000;
+    cursor: none;
+  }
+  /* The mascot's word, bottom right: big enough to read from the sofa. */
+  .greeting {
+    position: fixed;
+    right: 28px;
+    bottom: 28px;
+    z-index: 8000;
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    animation: greet-in 420ms var(--ease) both;
+  }
+  .greeting .bubble {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-width: min(460px, 70vw);
+    margin-bottom: 46px;
+    padding: 16px 20px;
+    border-radius: 22px 22px 6px 22px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    font-size: 20px;
+    line-height: 1.3;
+  }
+  .greeting .bubble b {
+    font-size: 24px;
+  }
+  @keyframes greet-in {
+    from {
+      opacity: 0;
+      transform: translateY(16px);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .greeting {
+      animation: none;
+    }
+  }
+
+  .door {
+    position: fixed;
+    inset: 0;
+    z-index: 9000;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 12px;
+    padding: 16px 24px 24px;
+    background: rgb(0 0 0 / 0.88);
+    color: #fff;
+  }
+  .doorbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .doorbar h2 {
+    margin: 0;
+    font-size: 1.6rem;
+  }
+  .door .close {
+    display: grid;
+    place-items: center;
+    width: 56px;
+    height: 56px;
+    border: 0;
+    border-radius: 50%;
+    background: rgb(255 255 255 / 0.16);
+    color: #fff;
+  }
+  .door :global(.cam),
+  .door :global(.frame) {
+    height: 100%;
+    min-height: 0;
+    aspect-ratio: auto;
+  }
+  .door :global(.frame img) {
+    object-fit: contain;
   }
 </style>

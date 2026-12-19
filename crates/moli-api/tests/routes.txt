@@ -8,11 +8,13 @@
 #   foyer   a stranger is refused (403); the household's devices may call it.
 #   humain  as foyer, and the household too is refused (403) without a person signed in with the
 #           house's code (some of these also need an owner).
+#   jeton   a device token is required even at home; an absent driver or an invalid token
+#           grants no reading or order (401/403/404/503). Positive scope tests live beside it.
 #
 # Remote (`oui` / `non`): reached through a remote entry (VPN, proxy, tunnel) or not. Least
 # privilege (I4): what an agent, a satellite, a machine or the installation calls, and what writes
-# secrets, stays at home. Checked now: every route says it, the sign-in stays reachable, MCP stays
-# at home; enforced on the remote entries when they exist (docs/SECURITY-MODEL.md, step 2).
+# secrets or the house's code, stays at home. Enforced on what comes in through [server.remote] (a
+# declared VPN or proxy): the test checks it behind a declared proxy, route by route.
 #
 # Limit: a handler that reads the person only after the body is parsed cannot be probed with an
 # empty body (it answers 400/422 first); such routes are listed `foyer` until they get a probe.
@@ -26,7 +28,11 @@ GET    /api/devices/{id}/review/events/{event}/{what}  foyer   non   # same rule
 GET    /api/devices/{id}/review/recording  foyer   non   # same rules as the snapshot; at home only (the past, clips the most)
 POST   /api/devices/{id}/print             humain  oui
 PUT    /api/devices/{id}/visibility        foyer   oui   # origin ui (a person) checked after the body
+PUT    /api/bricks/{id}                    foyer   oui   # origin ui (a person) checked after the body
 GET    /api/infra                          foyer   non
+GET    /api/calendars                      foyer   oui   # the calendars' coming events, read only; not for a guest
+PUT    /api/calendars/online               humain  non   # an online calendar's secret address
+GET    /api/agenda                         foyer   oui   # some days of the calendars, for the calendar page; not for a guest
 GET    /api/plan                           foyer   oui
 PUT    /api/plan                           humain  oui
 POST   /api/plan/images                    humain  oui
@@ -38,6 +44,11 @@ GET    /api/phones/{id}/app.apk            foyer   oui   # the app's file: the p
 POST   /api/phones/handoff                 public  oui   # Google sign-in in the app: one-time code + secret (PKCE)
 GET    /api/mobile/handoff                 foyer   oui   # a person Access just signed in (checked by the route)
 GET    /api/mobile/phones                  foyer   oui
+GET    /api/torque/{token}                 jeton   oui
+POST   /api/torque/{token}                 jeton   oui
+GET    /api/car/{token}/dashboard          jeton   oui
+POST   /api/car/{token}/action/{id}        jeton   oui
+GET    /api/vehicles                      foyer   oui
 PUT    /api/mobile/phones/{id}             foyer   oui
 DELETE /api/phones/{id}                    foyer   oui
 GET    /api/integrations/airzone                                 humain non
@@ -50,6 +61,16 @@ POST   /api/integrations/airzone/{instance}/withdraw             humain non
 POST   /api/integrations/airzone/{instance}/mode                 humain non
 POST   /api/integrations/devices/probe                           humain non
 POST   /api/integrations/devices                                 humain non
+POST   /api/integrations/matter/pairings                         humain non   # the code a person typed, to the running driver in memory
+POST   /api/integrations/matter/pairings/{id}                    humain non   # one round of the Bluetooth link the screen relays
+DELETE /api/integrations/matter/pairings/{id}                    humain non
+GET    /api/integrations/tesla/{instance}                        humain non
+POST   /api/integrations/tesla/{instance}/sign-in                humain non
+POST   /api/integrations/tesla/{instance}/sign-out               humain non
+GET    /api/integrations/matter/nodes                            humain non   # owner: the devices Moli paired itself
+GET    /api/integrations/matter/nodes/{node_id}/fabrics          humain non   # owner: the device's own fabric table
+POST   /api/integrations/matter/nodes/{node_id}/forget           humain non   # owner + fresh code: local record only, nothing sent to the device
+POST   /api/integrations/matter/nodes/{node_id}/fabrics/{fabric_index}/remove humain non # owner + fresh code: removes a stale fabric marked Moli/test vendor
 GET    /api/integrations/tuya-cloud        foyer   non
 PUT    /api/integrations/tuya-cloud        foyer   non
 GET    /api/integrations/overkiz-cloud     humain  non  # owner: independent cloud session status
@@ -57,13 +78,31 @@ DELETE /api/integrations/overkiz-cloud/{instance} humain non # owner: purge one 
 GET    /api/integrations/overkiz-cloud/{instance}/catalog humain  non  # owner: cached private catalogue
 GET    /api/integrations/overkiz-cloud/{instance}/definitions/{collection}/{index} humain  non  # owner: cached definitions
 POST   /api/integrations/overkiz-cloud/{instance}/requests humain  non  # owner: bounded observation/session requests
-PUT    /api/session/pin                    foyer   oui
+PUT    /api/session/pin                    foyer   non
 GET    /api/people                         foyer   oui
 POST   /api/people                         foyer   oui
 PUT    /api/people/{id}                    foyer   oui
 DELETE /api/people/{id}                    humain  oui   # owner
 POST   /api/people/{id}/invite             humain  oui   # owner
 PUT    /api/people/{id}/password           foyer   oui
+GET    /api/people/{id}/photo              foyer   oui   # a person's photo; not for a stranger
+PUT    /api/people/{id}/photo              foyer   oui   # the household but a guest, a guest their own (checked after the body)
+DELETE /api/people/{id}/photo              foyer   oui   # the household but a guest, a guest their own
+GET    /api/famille                        foyer   oui   # the family's chores, routines, meals, countdowns, events
+PUT    /api/famille/listes/{kind}          foyer   oui   # the household but a guest (checked after the body)
+POST   /api/famille/taches/{id}/fait       foyer   oui   # the household but a guest
+POST   /api/famille/routines/{id}/etapes/{step}  foyer   oui   # the household but a guest
+POST   /api/famille/recompenses/{id}/prendre  foyer   oui   # the household but a guest
+PUT    /api/famille/repas/{day}            foyer   oui   # the household but a guest (checked after the body)
+GET    /api/famille/vacances               foyer   oui   # school holidays of the house's zone
+PUT    /api/famille/zone                   foyer   oui   # the household but a guest (checked after the body)
+POST   /api/famille/evenements             foyer   oui   # the household but a guest (checked after the body)
+PUT    /api/famille/evenements/{id}        foyer   oui   # the household but a guest (checked after the body)
+DELETE /api/famille/evenements/{id}        foyer   oui   # the household but a guest
+GET    /api/famille/photos/{who}           foyer   oui   # the photo of someone of the calendar without an account
+PUT    /api/famille/photos/{who}           foyer   oui   # the household but a guest (checked after the body)
+DELETE /api/famille/photos/{who}           foyer   oui   # the household but a guest
+POST   /api/famille/lire                   humain  oui   # photos of a document read by the assistant: a person only
 PUT    /api/zones                          foyer   oui
 POST   /api/invitation                     public  oui
 POST   /api/session/setup                  foyer   non
@@ -89,6 +128,9 @@ GET    /api/assistant/recordings/{name}    humain  oui
 GET    /api/voice/{name}                   foyer   non
 GET    /api/assistant/settings             foyer   oui
 PUT    /api/assistant/settings             foyer   oui
+GET    /api/assistant/mascot               foyer   oui
+PUT    /api/assistant/mascot               foyer   oui
+POST   /api/assistant/mascot/action        foyer   oui
 PUT    /api/assistant/key                  foyer   non
 GET    /api/health                         foyer   oui
 GET    /api/media/{name}                   foyer   oui
@@ -106,6 +148,8 @@ DELETE /api/session                        public  oui
 GET    /api/history                        foyer   oui
 GET    /api/bench                          foyer   oui
 GET    /api/home                           foyer   oui
+POST   /api/home/cards/{name}               humain  oui   # a card put on the Accueil (home.json home), journaled
+DELETE /api/home/cards/{name}               humain  oui   # a card taken off the Accueil (home.json home), journaled
 GET    /api/system                         foyer   oui
 GET    /api/energy                         foyer   oui
 PUT    /api/energy/price                   foyer   oui   # a person (code) or an owner, checked after the body
@@ -126,9 +170,27 @@ POST   /api/automations/{id}/enabled       foyer   oui
 POST   /api/automations/{id}/run           foyer   oui
 POST   /api/automations/{id}/test          foyer   oui
 POST   /api/automations/{id}/restore       foyer   oui
+GET    /api/changes                        foyer   oui   # what agents and people changed in the configuration
+POST   /api/changes/{id}/undo              foyer   oui   # an agent never takes back a person's change (checked by the history)
+POST   /api/changes/sessions/{session}/undo  foyer   oui   # same rule, for an agent's whole session
+POST   /api/changes/points/{id}/restore    humain  oui   # back to a restore point: a person signed in
 GET    /api/events                         foyer   oui
 GET    /api/weather/forecast               foyer   oui
 GET    /api/weather/map                    foyer   oui
+GET    /api/weather/planes                 foyer   oui
+GET    /api/weather/planes/{call}/route     foyer   oui
 GET    /api/weather/land/{z}/{x}/{y}       foyer   oui
 POST   /mcp                                foyer   non
-POST   /mcp/readonly                       foyer   non  # reads only: the 3 writing tools are switched off
+POST   /mcp/readonly                       foyer   non  # reads only: every tool outside the `lire` scope is switched off
+GET    /.well-known/oauth-protected-resource                  public  oui   # remote connector ([mcp.remote]; 404 without): its metadata
+GET    /.well-known/oauth-protected-resource/connector/mcp    public  oui   # the same, suffixed with the connector's path
+GET    /.well-known/oauth-authorization-server                public  oui   # the box as authorization server (direct mode)
+POST   /oauth/register                     public  oui   # DCR: return addresses on the closed list, bounded
+GET    /oauth/authorize                    public  oui   # shows a code to type in the dashboard, nothing else
+POST   /oauth/token                        public  oui   # one-time code + PKCE, or a rotating refresh token
+POST   /connector/mcp                      jeton   oui   # an OAuth access token of a live grant; nothing else opens it
+GET    /api/connectors                     foyer   oui   # the grants (never a token)
+POST   /api/connectors/claim               humain  oui   # the page's code, then the house's code; configurer: an owner
+PUT    /api/connectors/suspended           foyer   oui   # off: anyone of the household; back on: a person with the code, from home (checked after the body)
+DELETE /api/connectors                     foyer   oui   # every grant (safe: it only takes away)
+DELETE /api/connectors/{id}                foyer   oui   # its person or an owner

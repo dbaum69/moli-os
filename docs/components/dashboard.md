@@ -14,16 +14,16 @@ Le flux SSE `/api/events` est ouvert **une seule fois** et partagé (`web/src/li
 
 | Page | Route | Contenu |
 |---|---|---|
-| Accueil | `#/` | date, salut, heure, météo ; alertes seulement quand il y a un souci (fumée, eau, portes, sonnette, piscine, approbations) ; une carte **Alarme** si une centrale est là (mode, batterie, GSM, sirènes ; désarmer en un geste, armer avec confirmation ; masquer l'appareil la retire de l'Accueil) ; lumières favorites, et dessous **Ambiance** : le choix de la pièce (pastilles, la dernière choisie est retenue sur l'appareil) et le bandeau d'ambiances ; électricité (jauge du jour vs hier, et à côté la jauge **en direct** du Linky sur l'abonnement, `[energy.live]` : sa couleur dit combien on tire, pas la distance à l'abonnement, verte au calme, orange dès `warn` (par exemple 2 kVA), rouge au double ; mot « calme / modérée / soutenue / forte ») ; clims (cadran **tactile** : on fait glisser le doigt sur l'anneau pour la consigne, le point gris = la température de la pièce, la perle = la consigne, visibles même clim éteinte ; une consigne glissée clim éteinte part tout de suite et la clim démarre dessus ; marche/arrêt, consigne ± 0,5 °C regroupée en un seul ordre, mode, dès que le profil sait écrire) ; sonnette (en **direct** tant qu'on regarde : page affichée et un geste il y a moins de 2 min, à la maison ou partout avec `live_outside` ; sinon l'image toutes les 15 s ; + dernier passage réel, lu dans l'historique) ; télécommande ; dehors en bref **Mise à jour du 7 oct.** : une tuile de lumière peut en commander plusieurs (`favorites.lights[].also` : par exemple une pièce et son couloir) ; Électricité : les plus gros consommateurs du moment en légende ; Climatisation : coût du jour et du mois par clim (compteur de son circuit, sinon « coût non mesuré ») ; Dehors : l'humidité à la place de la couleur Tempo. |
+| Accueil | `#/` | date, salut, heure, météo ; alertes seulement quand il y a un souci (fumée, eau, portes, sonnette, piscine, approbations) ; une carte **Alarme** si une centrale est là (mode, batterie, GSM, sirènes ; désarmer en un geste, armer avec confirmation ; masquer l'appareil la retire de l'Accueil) ; lumières favorites, et dessous **Ambiance** : le choix de la pièce (pastilles, la dernière choisie est retenue sur l'appareil) et le bandeau d'ambiances ; électricité (jauge du jour vs hier, et à côté la jauge **en direct** du Linky sur l'abonnement, `[energy.live]` : sa couleur dit combien on tire, pas la distance à l'abonnement, verte au calme, orange dès `warn` (par exemple 2 kVA), rouge au double ; mot « calme / modérée / soutenue / forte » ; la tension actuelle du compteur s'affiche sous le chiffre en direct (« 216 V », infobulle « Tension actuelle : 216 V ») à la place du repère abonnement — premier point de sémantique `voltage` du compteur (`voltage_1` du Linky, `tension` du profil teleinfo) ; un compteur sans point de tension n'affiche rien) ; clims (cadran **tactile** : on fait glisser le doigt sur l'anneau pour la consigne, le point gris = la température de la pièce, la perle = la consigne, visibles même clim éteinte ; une consigne glissée clim éteinte part tout de suite et la clim démarre dessus ; marche/arrêt, consigne ± 0,5 °C regroupée en un seul ordre, mode, dès que le profil sait écrire) ; sonnette (en **direct** tant qu'on regarde : page affichée et un geste il y a moins de 2 min, à la maison ou partout avec `live_outside` ; sinon l'image toutes les 15 s ; + dernier passage réel, lu dans l'historique) ; télécommande (ce que la télé montre, comme dans la page Salon : l'appli et le titre, « en pause » le cas échéant, et l'affiche ou la miniature dans l'écran de l'icône, atténuée en pause ; sinon « La télé est allumée » ; `lib/tv.js`) ; dehors en bref **Mise à jour du 7 oct.** : une tuile de lumière peut en commander plusieurs (`favorites.lights[].also` : par exemple une pièce et son couloir) ; Électricité : les plus gros consommateurs du moment en légende ; Climatisation : coût du jour et du mois par clim (compteur de son circuit, sinon « coût non mesuré ») ; Dehors : l'humidité à la place de la couleur Tempo. |
 | Moli | `#/moli` | l'assistant plein écran : la conversation à gauche, **l'écran se compose** à droite avec les cartes choisies par Moli (voir [moli.md](moli.md)) |
-| Salon | `#/salon` | télécommande porcelaine (touches ou **pavé tactile** : glisser = flèches, toucher = OK ; clavier), « à l'écran », barre de son, Ambilight, lampes. La télécommande n'offre que les touches que la télé annonce (point `key` : pas de sourdine sur une Apple TV) ; les boutons d'applis viennent de la télé quand elle les liste (point `apps`, « nom=identifiant » par ligne : ses favoris parmi Netflix, YouTube, Disney+, Prime Video, CANAL+, TV), sinon la liste Android |
+| Salon | `#/salon` | télécommande porcelaine (touches ou **pavé tactile** : glisser = flèches, toucher = OK ; clavier), « à l'écran », barre de son, Ambilight, lampes. La télécommande n'offre que les touches que la télé annonce (point `key` : pas de sourdine sur une Apple TV) ; les boutons d'applis viennent de la télé quand elle les liste (point `apps`, « nom=identifiant » par ligne : ses favoris parmi Netflix, YouTube, Disney+, Prime Video, CANAL+, TV, Molotov ; « Voir toutes les applis » montre les autres), sinon la liste Android |
 | Pièces | `#/pieces` | une carte par pièce : groupe Hue, lampes (curseur de luminosité ; lampe couleur : pastille qui ouvre une palette, trois blancs par température et huit couleurs + « autre couleur », et un bouton **Flamme** quand le point `effect` de la lampe propose `flame` (un appui la lance, un second l'arrête, comme le choix d'une couleur ou d'un blanc) ; en mode couleur l'ampoule de la tuile prend la teinte ; la tuile « Toute la pièce » a la même palette, appliquée à chaque lampe de la pièce qui sait la prendre) ; bouton **Ambiances** : un bandeau (Feu de cheminée, Bougies, Fin de journée, Cocooning, Fête, Océan, Forêt, Aurore boréale, Romantique, Cinéma, Lecture, Veilleuse), aussi sur la page Salon, volets (ouvrir / stop / fermer, et un curseur d'ouverture quand l'appareil a un point de sens `position`), clims, prises, médias, capteurs en pastilles ; « Protégée » sur les chambres ; « Tout éteindre » ; une prise qui mesure sa conso (point de sens `power`, en W ou kW) la dit sur sa pastille tant qu'elle est allumée (« Allumée · 42 W », aussi dans l'infobulle en mode icônes) **Depuis le 7 oct., cartes compactes** (`ui/RoomCard.svelte`) : en-tête = température de la pièce (moyenne de ses sondes et clims, jauge froid → chaud), ambiances (pastille), petit interrupteur de toutes ses lumières (jamais télé ni prises) ; lumières, télé, enceinte, prises en petites pastilles côte à côte, icônes parlantes (suspension, spot, lampe, ventilateur, prise…), ⚙ pour les réglages d'une lampe (luminosité, couleurs, ampoule par ampoule, ventilateur) ; une clim sur une ligne (le cadran au toucher) ; affichage « Aa » (noms) ou icônes seules, retenu par appareil (`pieces-look`). **Boutons et télécommandes** (#198, #211) : leur dernier appui en pastille, « double · il y a 3 min », pendant 10 min (puis toujours dans le filtre « Capteurs ») ; rien tant qu'aucun appui n'a été vu (`lastPress`, `pressWord`). **Capteurs** : chaque pastille de mesure dit au survol quel appareil la donne, « <nom> : <valeur> » (« Capteur luminosité Sud : 118 lx », « Sonde : 62 % », « Détecteur : présence », « Porte atelier : fermée ») ; une mesure notée garde son niveau après la valeur (« … : 1 200 ppm · Attention »). Un bouton se reconnaît au sens `press` de son point, posé par son pilote (Zigbee2MQTT, Hue, Dirigera, Tuya), jamais à sa clé ; une télécommande à plusieurs boutons (variateur Hue) a une seule pastille, celle du dernier bouton appuyé, qui le nomme (« Bouton 2 · simple »). Chaque geste est nommé par l'événement qui le termine : « simple » (`single`, `click`, `short_release`), « double » (`double`, `double_click`, `double_short_release`), « maintenu » (`hold`, `long`, `press`, `long_press`, `repeat`, `long_release`) ; `initial_press`, le début d'un appui Hue, se dit « appui » ; une autre valeur s'affiche telle quelle. |
 | Lumières (D12) | partout | une lampe injoignable est « Coupée à l'interrupteur » (jamais comptée allumée, pas de halo ; un appui l'explique) ; une pièce Hue est « Toute la pièce », jamais une lampe ni une pastille du plan ; un **luminaire** (`lumieres:…`) remplace ses ampoules et son relais dans les vues de la famille, avec un bouton « ampoule par ampoule » (une couleur chacune) ; « Tout éteindre » une pièce = ses lampes et luminaires une à une, jamais la télé, l'enceinte ni les prises ; les ambiances visent les ampoules d'un luminaire. `home.svelte.js` : `isOn` (injoignable = éteint, groupe = une de ses lampes joignables), `isFixture`, `isGroup`, `fixtureOf`, `unpowered` |
 | Plan | `#/plan` | **le plan vivant** : un onglet par étage. Étage **dessiné** (`plan/Drawing.svelte`) : la maison redessinée en SVG depuis la donnée, zoom molette / pincement / double tap / boutons, 5 habillages (Plan, Blueprint, Nuit, Aquarelle, **Réel** ; choix par appareil, défaut de la maison en modification), chaque lampe allumée projette un halo découpé par sa pièce, les pièces se teintent ; bouton **3D** (`plan/House3D.svelte` + `plan/scene3d.js`, three.js chargé à la demande) : étages empilés, murs coupés à 60 % sur l'étage regardé, meubles modélisés (`plan/furniture3d.js` : lits, canapés, chaises, voitures, trampoline, transat…), murs de biais et murets, toit de tuiles sur l'étage qui en a un (le regarder = la maison de dehors), vraies lumières, éclairage d'environnement calculé sur place et ombres douces du soleil (redessinées seulement quand la scène change), toucher une perle = l'appareil. L'habillage **Réel** dessine la maison telle qu'elle est, depuis la donnée : sol de chaque pièce (carrelage, parquet, gazon… textures dessinées dans le navigateur, `plan/textures3d.js`, rien à télécharger), peinture et murs peints ou imprimés, façade et bandeau du toit, cadres des fenêtres, couleurs propres des meubles, piscine hors-sol, escalier ouvert ; un agent les écrit à partir de photos des pièces. En modification d'un étage dessiné : ajouter / déplacer / tourner / redimensionner un élément (lit, canapé, voiture…), « poser les appareils dans leur pièce ». Étage **image** (ancien mode) : l'image du plan, une lumière allumée brille, une porte ouverte ou une présence se colore, une fumée ou une fuite clignote ; toucher = allumer/éteindre (lumières, prises), caméras et télé ouvrent leur page, le reste ouvre une fiche. « Modifier » : ajouter un étage avec son image (photo du plan acceptée), poser un appareil (le choisir dans la liste, toucher le plan), glisser pour déplacer ; enregistrer demande le code. Données : `data/plan.json`, images dans `data/plan/` (voir [api.md](api.md)). |
 | Carte | `#/carte` | où sont les gens (leurs téléphones, appli Moli) et les zones des automatismes (`pages/Carte.svelte`). L'onglet n'apparaît que si un pilote de téléphones tourne ou si quelqu'un a une position connue (`lib/map-tab.js`) : une maison sans téléphone ne voit pas de carte vide, et l'onglet revient seul au premier téléphone appairé |
-| Caméras | `#/cameras` | (onglet présent s'il y a une caméra, ou de quoi remplir la carte Sécurité de la page : un capteur de porte, un détecteur de mouvement, un interrupteur de la pièce « Sécurité », `doors` de `home.json` ; `lib/tabs.js`) mur d'images (rafraîchies si visibles, une image qui ne vient pas abandonnée après 10 s ; caméras sur batterie au toucher seulement), plein écran avec les passages du jour. **Le passé** (une caméra dont l'enregistreur le dit, appareil `review: true` : Frigate avec `review`, voir [pilotes.md](pilotes.md)), **à la maison seulement** (colonne `distant` de `routes.txt` ; loin de la maison, images et direct comme avant) : en haut, les **derniers événements** des 24 h de toutes ces caméras en vignettes (un appui ouvre la caméra sur ce moment ; redemandés chaque minute ou quand les caméras changent, pas quand un autre appareil arrive), et la carte Sécurité reste dessous (portes, présences, commande d'alarme). Le plein écran devient une **visionneuse** (`ui/CameraReview.svelte`, `lib/review.js`) : le direct (ou l'image si le direct échoue), la **frise d'un jour** (alertes, détections, plages enregistrées ; jour précédent / suivant ; « aujourd'hui » passe minuit, visionneuse ouverte), toucher un moment le rejoue (10 min d'enregistrement chargées d'un coup, flèches ±1 min, Maj ±10 min), un événement se revoit en vidéo ou en photo, les **zones** de l'enregistreur en surimpression (aux proportions de l'image affichée : aucune image demandée pour elles, une caméra sur batterie ne se réveille pas pour rien), la liste du jour filtrable par ce qui a été vu (personne, voiture…) ; dessous, les appuis sur la sonnette des 24 h tirés de l'historique, quand la caméra en a (l'enregistreur ne les dit pas). Une panne de l'enregistreur se dit « Frigate ne répond pas » (le détail au survol) ; un refus (invité, pièce protégée) dans les mots du serveur |
+| Caméras | `#/cameras` | (onglet présent s'il y a une caméra, ou de quoi remplir la carte Sécurité de la page : un capteur de porte, un détecteur de mouvement, un interrupteur de la pièce « Sécurité », `doors` de `home.json` ; `lib/tabs.js`) mur d'images (rafraîchies si visibles, une image qui ne vient pas abandonnée après 10 s ; caméras sur batterie au toucher seulement), plein écran avec les passages du jour. **Le passé** (une caméra dont l'enregistreur le dit, appareil `review: true` : Frigate avec `review`, voir [pilotes.md](pilotes.md)), **à la maison seulement** (colonne `distant` de `routes.txt` ; loin de la maison, images et direct comme avant) : en haut, les **derniers événements** des 24 h de toutes ces caméras en vignettes (un appui ouvre la caméra sur ce moment ; redemandés chaque minute ou quand les caméras changent, pas quand un autre appareil arrive), et la carte Sécurité reste dessous (portes, présences, commande d'alarme). Le plein écran devient une **visionneuse** (`ui/CameraReview.svelte`, `lib/review.js`) : le direct (ou l'image si le direct échoue ; une caméra d'une pièce protégée passe en direct pour une session humaine, avec le code, comme ses images, sinon ses images seulement), la **frise d'un jour** (alertes, détections, plages enregistrées ; jour précédent / suivant ; « aujourd'hui » passe minuit, visionneuse ouverte), toucher un moment le rejoue (10 min d'enregistrement chargées d'un coup, flèches ±1 min, Maj ±10 min), un événement se revoit en vidéo ou en photo, les **zones** de l'enregistreur en surimpression (aux proportions de l'image affichée : aucune image demandée pour elles, une caméra sur batterie ne se réveille pas pour rien), la liste du jour filtrable par ce qui a été vu (personne, voiture…) ; dessous, les appuis sur la sonnette des 24 h tirés de l'historique, quand la caméra en a (l'enregistreur ne les dit pas). Une panne de l'enregistreur se dit « Frigate ne répond pas » (le détail au survol) ; un refus (invité, pièce protégée) dans les mots du serveur |
 | Alarme | `#/alarme` | l'alarme tenue par Moli (pilote `alarm`, voir `integrations/alarm/README.md`), présente seulement quand elle existe : un bloc dit où elle en est (désarmée, sortie avec le compte à rebours, armée, entrée, déclenchée, la cause) et choisit le mode ; une fois un mode choisi, seul « Désarmée » se propose (l'alarme refuse un autre mode, `off` d'abord, le code demandé si `[[guard.code_each_time]]` le veut). Un mode dont un capteur voit quelque chose est grisé, avec le nom du capteur. Capteurs avec leur état et leurs modes ; journal des 7 derniers jours (armements, refus, entrées, déclenchements, capteurs muets, avec les capteurs en cause), qui défile. **Réglages** (désarmée seulement) : modes et délais, capteurs par mode, « immédiat » ; enregistrer demande le code ; un brouillon qui ne change rien ne s'enregistre pas. Les centrales physiques (#215) viendront dessous, avec leur carte |
-| Énergie | `#/energie` | en ce moment (Linky en direct coloré selon la conso, repère à `warn`, prochain changement heures creuses / pleines), aujourd'hui (au rythme d'hier), mois + projection vs mois dernier + part en heures creuses, Tempo ; **conseils du moment** (`lib/energy-advice.js` : porte ouverte clim allumée, grosse conso en heures pleines et qui tire, clim alors qu'il fait plus frais dehors, consignes, pompe de piscine en heures pleines, heures creuses en cours ou proches, talon (heure la plus calme de chaque jour, médiane sur 7 jours) en €/an) ; qui consomme maintenant ; où ça part (aujourd'hui / hier / ce mois, par circuit, %) ; **journée type** (moyenne heure par heure sur 7 jours, heures creuses **apprises** de l'historique du point PTEC, talon) ; graphe 24 h / 30 j / 12 mois. Mobile : une colonne, chiffres deux par deux **Journée type** : la journée en cours par-dessus (repère sur chaque heure passée, « aujourd'hui jusqu'à X h : … kWh, d'habitude … (± %) ») ; lumières estimées « ≈ estimé » dans « qui consomme » et « où ça part ». |
+| Énergie | `#/energie` | en ce moment (Linky en direct coloré selon la conso, repère à `warn`, prochain changement heures creuses / pleines) : la ligne sous le chiffre dit la tension mesurée (« tension 216 V ») là où était la puissance souscrite — sous charge, les volts que la maison reçoit en disent plus que les ampères autorisés ; repli sur l'abonnement (`energie.now.plan`) si le compteur n'a pas de point de tension —, aujourd'hui (au rythme d'hier), mois + projection vs mois dernier + part en heures creuses (seulement si un compteur `grid` est celui des heures creuses : rien avec un prix unique), Tempo ; **conseils du moment** (`lib/energy-advice.js` : porte ouverte clim allumée, grosse conso en heures pleines et qui tire, clim alors qu'il fait plus frais dehors, consignes, pompe de piscine en heures pleines, heures creuses en cours ou proches, talon (heure la plus calme de chaque jour, médiane sur 7 jours) en €/an) ; qui consomme maintenant ; où ça part (aujourd'hui / hier / ce mois, par circuit, %) ; **journée type** (moyenne heure par heure sur 7 jours, heures creuses **apprises** de l'historique du point PTEC, talon) ; graphe 24 h / 30 j / 12 mois. Mobile : une colonne, chiffres deux par deux **Journée type** : la journée en cours par-dessus (repère sur chaque heure passée, « aujourd'hui jusqu'à X h : … kWh, d'habitude … (± %) ») ; lumières estimées « ≈ estimé » dans « qui consomme » et « où ça part ». **Compteurs en retard sans mesure en direct** (Linky par Enedis, Gazpar par GRDF ; `lib/energy-late.js` : le serveur donne un dernier jour d'électricité dans `last_days` et rien n'est mesuré en direct ; sinon, « En ce moment » et « Aujourd'hui » restent) : « Dernier jour connu » par énergie (date, kWh, coût, écart à un jour habituel) au lieu de « En ce moment » et « Aujourd'hui », « relevés jusqu'au … » sous le mois, ni « qui consomme », ni « où ça part », ni la journée heure par heure sans circuit mesuré ; carte Accueil « Énergie » : une jauge par énergie (dernier jour vs jour habituel), élec. et gaz du mois avec leur fin de mois estimée. Graphe : 30 jours par défaut (24 h à un clic), sans bascule Appareils / Tarif quand elles diraient la même chose ; dans ce mode seulement, le gaz s'empile au-dessus de l'électricité (ailleurs, il reste à part), et le gaz du dernier jour qu'il atteint, de minuit à 6 h seulement (la journée gazière de GRDF va de 6 h à 6 h), est hachuré en gris (`partialGasDay`) ; un jour qu'un compteur en retard n'a jamais donné est dessiné en pointillé et nommé sous le graphe. |
 | Impression 3D | `#/impression` | (onglet présent s'il y a une imprimante : `progress` et `nozzle_temperature`, comme `deviceKind` ; `lib/tabs.js`) une carte par imprimante (Klipper, Bambu) : état, vignette du travail, progression, couche, temps restant et heure de fin, buse / plateau / enceinte, têtes et filaments (couleurs ; AMS pour Bambu), lumière, **pause / reprise / annulation** (annuler demande une confirmation) ; totaux (impressions, heures, km de filament). Sur l'Accueil, une pastille tant qu'une impression tourne, est en pause ou en erreur ; dans Pièces, une pastille sur la carte de la pièce |
 | Dehors | `#/dehors` | météo (soleil calculé), air/UV, piscine (pH, chlore, filtration : `outdoor.pool`, sinon l'appareil d'une pièce extérieure qui mesure pH ou chlore ; la pompe seulement par `outdoor.pool_pump`), une carte par pièce extérieure (`rooms[].outside`) avec ses lumières, portail, volets, prises et capteurs comme dans Pièces (sauf une station déjà sur « Données réelles »), jardin (`outdoor.garden_lights`, clé ancienne : les lumières qu'aucune pièce extérieure ne montre déjà), caméras extérieures (favorites et celles des pièces extérieures, une fois chacune). Avec `[outdoor]` dans `moli.toml` (#210, voir [pilotes.md](pilotes.md), `dehors`), la température, l'humidité, le vent, les rafales, la pluie du jour et l'UV viennent de `dehors:meteo` : chacun porte une pastille visible sans survol, « mesuré » (une station) ou « prévu » (« prévu · station muette » quand une station a ce sens mais s'est tue) ; un appui dit la source et l'âge (« Station · il y a 25 min »). La direction du vent s'écrit après sa vitesse (N, NNE…). Une carte « Données réelles » montre chaque station : toutes ses mesures (pas ses réglages, ce qui se règle, ni sa radio), chacune avec son âge. En bas, le crédit dit les deux : prévisions et mesures. **Partout ailleurs aussi** (#246) : l'Accueil (la grande température, avec sa pastille « mesuré » / « prévu » à côté ; l'humidité et l'UV de la carte « Dehors »), la carte météo de Moli (température, vent) et le Plan (la température du jardin) lisent `dehors:meteo` quand il a la valeur, sinon la prévision comme avant (`readOutside` de `lib/outside.js`, qui ne décide rien : c'est `dehors:meteo` qui choisit). Ces pages-là ne portent pas de pastille, sauf la grande température de l'Accueil. Sous la ligne « Ressenti · max · min » (la prévision) de la page Dehors, « Mesuré aujourd'hui : max · min » quand une station mesure la température (`measured_max` / `measured_min`, #246) ; l'Accueil garde le max/min prévu. Le ciel, le max/min du jour, le lever et le coucher, la nébulosité et l'indice de qualité de l'air restent la prévision : aucune station ne les donne. **Le soleil** (#258) : sous le lever et le coucher, sa hauteur et sa direction (« hauteur 24° · SSO ») depuis `dehors:soleil`, calculé dans la maison ; un arc léger du lever au coucher, le soleil dessus de jour, sans soleil la nuit ; et, avec `[[sun.facade]]`, une pastille par façade (« Soleil sur »), colorée quand le soleil tape dessus (`<id>_sun`), son incidence au survol. Les noms des façades viennent du point `facades` (`id=name`, une par ligne) |
 | Automatismes | `#/automatismes`, `#/automatismes/<id>` | liste, idées, éditeur à canevas (voir [automatismes.md](automatismes.md)) |
@@ -69,6 +69,24 @@ son interrupteur. Le thème choisi est retenu par écran (`maison-palette` dans 
 sans choix, l'écran prend celui de la maison (`theme` de `home.json`), sinon Porcelaine. Seuls les onglets éteints sont mémorisés (`maison-onglets` dans le navigateur) :
 chaque écran a son menu, et un onglet qui apparaît plus tard (une première caméra) se montre de
 lui-même. Accueil ne s'éteint pas. Un onglet que la maison n'a rien pour remplir n'est pas listé.
+
+**Les briques de la maison** (carte de Système, `ui/BricksCard.svelte`, `lib/bricks.js`) : le
+même choix, mais pour **tous les écrans**. Une brique possède des pages (Moli, Parler,
+Télécommande, Plan, Carte, Chauffage, Volets Somfy, Sécurité, Énergie, Dehors, Impression
+3D, Automatismes, Serveurs) ; éteinte, ses pages quittent le menu de chaque écran, les blocs de
+l'accueil qui y mènent disparaissent, et un lien vers une de ses pages ramène à l'accueil.
+Éteindre l'assistant retire aussi la bulle « Demander à Moli ». Rien d'autre ne s'arrête : les
+pilotes tournent, l'historique enregistre, Moli et les agents (MCP) atteignent toujours les
+appareils. Enregistré dans `home.json` (`bricks.off`) par `PUT /api/bricks/{id}` (une personne,
+code demandé) ; les autres écrans relisent la mise en page aussitôt. Une brique allumée sans rien
+à montrer le dit (« En attente d’un appareil »). Accueil, Pièces et Système
+ne sont pas des briques.
+
+Une page sans rien à montrer n'est pas listée : Télécommande sans télé ni enceinte choisies pour le
+salon (`salon` de `home.json`), Parler sans enceinte qui parle (`say` ou `announce` inscriptible),
+Énergie sans compteur (`/api/energy` répond 404), Dehors sans météo, station, piscine ni jardin
+(`lib/tabs.js`). Une maison sans appareil rangé dans une pièce voit, en haut de l'accueil, une
+carte « Pour commencer » (ajouter une prise, brancher un système, choisir les briques).
 Une page éteinte s'ouvre toujours par son adresse (`#/plan`).
 
 La feuille règle aussi **le menu** de l'écran (`lib/menu.js`) : sa **position** (gauche, droite,
@@ -78,6 +96,12 @@ flottant : une carte détachée du bord) et **l'ordre** des onglets (flèches mo
 « Revenir à l'ordre d'origine »). Accueil reste premier ; un onglet qui apparaît plus tard prend sa
 place d'origine après ceux qu'on a rangés. Retenu par écran (`maison-menu` dans le navigateur) ;
 sans choix, l'écran prend le `menu` de `home.json`, sinon le menu classique à gauche.
+
+La mascotte pixel de Moli accompagne la conversation sur téléphone et dans la bulle.
+Sa bouche suit le niveau sonore de la réponse. Dans les réglages de l’assistant, la
+tenue (classique ou Noël) et la couleur sont communes aux écrans. Les boutons Salto,
+Coucou et Danse déclenchent le même geste court qu’une demande vocale.
+Le dessin partagé se trouve dans `web/src/maison/lib/mascot/`.
 
 ## La mise en page de la maison : `data/home.json`
 
@@ -91,9 +115,10 @@ telles que les appareils les nomment).
   "rooms": [{ "name": "Chambre des enfants", "icon": "bed-outline", "aliases": ["Chambre 2"] }],
   "favorites": {
     "lights":  [{ "id": "hue:…", "name": "Salon", "icon": "sofa-outline" }],
-    "climate": [{ "id": "clim-salon:…", "name": "Salon" }],
+    "climate": [{ "id": "clim-salon:…", "name": "Salon", "sensor": "z2m:…/temperature", "setpoint": "maison:cible_salon/value" }],
     "switches": [{ "point": "tuya:…/switch_1", "name": "Appareil photo", "icon": "camera" }],
-    "cameras": [{ "id": "reolink:…", "name": "Sonnette", "refresh": 10 }, { "id": "reolink:…", "name": "Allée", "refresh": 60, "battery": true }]
+    "cameras": [{ "id": "reolink:…", "name": "Sonnette", "refresh": 10 }, { "id": "reolink:…", "name": "Allée", "refresh": 60, "battery": true }],
+    "warmth": "maison:chauffage_decalage/value"
   },
   "salon":   { "tv": "tele:…", "speaker": "sonos:…", "room_light": "hue:…", "lamps": ["hue:…"] },
   "doors":   [{ "id": "tuya:…", "name": "Entrée" }],
@@ -106,11 +131,141 @@ telles que les appareils les nomment).
 }
 ```
 
+- `favorites.cameras[].outdoor` (facultatif, `false`) : cette caméra ne s'affiche pas sur la page
+  Dehors (où vont sinon les caméras favorites, sauf une sonnette), seulement sur les autres pages.
+  Une caméra d'une pièce extérieure reste montrée par sa pièce.
+- `favorites.climate[].sensor` / `setpoint` (facultatifs) : une clim mesure l'air à sa sortie, en
+  haut du mur ; en chauffage elle lit plusieurs degrés de trop. `sensor` = un thermomètre de la
+  pièce (point `appareil/clé`) : la carte affiche sa valeur (celle de la clim si le relevé a plus
+  de 30 min) et, en petit, ce que mesure la clim (et sa consigne si `setpoint` est donné).
+  `setpoint` = le point qui tient la **cible de la pièce** (un thermostat de Moli, une aide qu'un
+  automatisme suit) : le cadran et − / + règlent cette cible, dans ses bornes et son unité, et
+  plus la consigne de la clim. La même carte sur l'Accueil, dans les pièces et dans Moli.
+- `favorites.warmth` (facultatif) : **« Plus chaud, moins chaud »** pour toute la maison, en tête
+  de l'Accueil (carte `warmth`). Deux gros boutons et « Revenir à l'habitude » règlent un point
+  numérique, en général une aide `kind = "number"` (−2 à 2, pas de 0,5 : les bornes et le pas
+  viennent du point). Ce point ne chauffe rien seul : les automatismes de chauffage l'ajoutent à
+  leurs consignes, `{"from": "maison:chauffage_jour/value", "plus": "maison:chauffage_decalage/value"}`
+  ([automatismes](automatismes.md)). Rangez l'aide dans une pièce non protégée si la maison doit
+  pouvoir s'en servir sans code.
 - `favorites.switches` (facultatif) : les interrupteurs dont la maison se sert le plus (une prise,
   une sortie de multiprise), en haut de l'Accueil, juste sous le ciel : un appui allume ou éteint
   le point (`point` = `<appareil>/<clé>`, valeur vrai/faux), la pastille est colorée quand il est
   allumé, grisée quand l'appareil ne répond pas. `icon` : un nom du jeu d'icônes (`power` par défaut).
+  Avec `value`, un appui écrit cette valeur au lieu d'allumer ou d'éteindre, et la pastille est
+  colorée tant que le point la garde : une scène en un geste
+  (`{ "point": "scenes:maison/scene", "value": "nuit", "name": "Nuit", "icon": "moon" }`), le luminaire
+  d'une pièce se met lui en simple interrupteur (`lumieres:<id>/on`).
   La garde s'applique comme partout (pièce protégée, heures calmes).
+- `home` (facultatif) : les cartes de l'Accueil, **dans l'ordre** :
+  `"home": ["doorbell", "energy", "routines", "outdoor"]`. Noms : `warmth` (« Plus chaud, moins
+  chaud », si `favorites.warmth`), `lights` (Lumières, avec
+  Ambiance), `energy` (électricité), `charts` (graphiques de `charts`), `routines`, `climate`
+  (clims), `robot`, `doorbell` (« Devant la porte »), `remote` (Télécommande), `outdoor` (Dehors), et
+  `custom:<id>` pour une carte de la maison (`cards`, ci-dessous).
+  Sans `home`, l'Accueil reste tel quel. Avec, seules les cartes listées s'affichent (une carte qui
+  n'a rien à montrer reste cachée, comme avant). `energy`, `charts` et `routines` gardent leur
+  colonne commune, placée là où la première est listée. Les alertes, l'alarme, les raccourcis et
+  les modes de la maison restent toujours en haut, hors de la liste : on ne peut pas les cacher par
+  mégarde. Un nom inconnu est ignoré et **dit dans le journal** de Moli (à la première lecture, puis quand le
+  fichier change) et par `moli-os check-config` (`lib/home-cards.js`, `moli-api` `home_layout`).
+- **Registre des cartes de l'Accueil** (`web/src/maison/lib/accueil-cards.js`, #463) : chaque carte
+  se déclare une fois (`registerCard`) : son bloc (`id`), le nom que lui donne `home`, sa place
+  (`wide`, `tiny`, `first`), ce qu'elle lit pour s'afficher (`shown`) et, si elle se dessine
+  elle-même, son `component`. L'Accueil, la liste des noms (`lib/home-cards.js`) et ses blocs
+  (`lib/accueil.svelte.js`) en découlent ; les cartes du cœur y passent comme les autres. Le
+  serveur garde sa liste (`HOME_CARDS`), vérifiée contre le registre par un test.
+- `cards` (facultatif) : les **cartes de la maison** (#343), écrites à la main pour l'instant :
+  un titre, une icône et des lignes d'éléments qui réunissent ce qui sert ensemble (le portail,
+  les portes du garage et leur capteur, la caméra de l'entrée…).
+
+  ```json
+  "cards": [{
+    "id": "entrees-sorties", "title": "Entrées/Sorties", "icon": "gate",
+    "rows": [
+      [{ "point": "z2m:0x…/state_l1", "name": "Portail voiture" }],
+      [{ "point": "porte-voiture:…/impulse", "name": "Garage 1", "state": "z2m:0x…/contact" }],
+      [{ "camera": "frigate:garage" }]
+    ]
+  }]
+  ```
+
+  - `id` : lettres minuscules, chiffres et tirets (40 au plus), unique ; `title` et `icon`
+    facultatifs (`icon` : un nom du jeu d'icônes, sinon celle par défaut).
+  - Un élément est **un** de : `point` (`<appareil>/<clé>`, la tuile suit le point : une
+    impulsion donne un bouton « Impulsion », un interrupteur une bascule, un capteur binaire
+    « Ouvert / Fermé » ou « Oui / Non », une mesure sa valeur et son unité), `device` (l'appareil
+    avec sa propre tuile : lumière, volet, impulsions ; sinon son nom et « En ligne »), `camera`
+    (la miniature, redemandée au rythme de la caméra dans `favorites.cameras`, sinon toutes les
+    15 s ; un toucher ouvre la page Caméras). `name` et `icon` facultatifs (ceux de
+    l'appareil par défaut). `state`, sur un `point` seulement : un binaire lisible (le contact
+    d'une porte) qui dit l'état de ce que l'impulsion commande (« Fermé », « Ouvert · il y a
+    12 min ») ; ouvert, la tuile le dit dans la couleur d'alerte de la maison (`--warm`), comme
+    une porte ouverte dans Pièces.
+  - Place : sans `home`, les premières cartes de la grille (sous les alertes et l'alarme, une
+    colonne sur trois sur un grand écran, comme les autres cartes) ; avec `home`, là où la liste
+    met `custom:<id>` (une carte non listée ne s'affiche pas).
+  - **Garde-fous du serveur** (`/api/home`, `moli-api` `home_layout`) : 12 cartes, 6 lignes de
+    4 éléments, textes de 40 caractères ; le reste est coupé, une icône inconnue retirée, un
+    élément mal formé ou une carte sans `rows` ignorés ; un `id` en double n'est gardé qu'une fois.
+    Un appareil que la maison n'a plus est marqué `missing` (« Indisponible »), la page tient.
+    Un **invité** reçoit la carte sans ce qu'il ne voit pas (ni le nom), sans caméra (pas
+    d'image pour un invité), et pas de carte vide. Les écarts sont dits dans le journal et par
+    `moli-os check-config`.
+  - La carte n'ouvre aucun droit : chaque ordre passe par `act` et `/api/command`, donc par la
+    garde comme partout (pièce protégée, code demandé à chaque fois, heures calmes).
+  - L'assistant peut montrer une carte de la maison sous sa réponse (`show`, genre `custom`,
+    voir [moli.md](moli.md)).
+  - Une personne (code de la maison) choisit où va une carte de la maison (#343) : sous une
+    carte que l'assistant montre, « Ajouter à l'accueil » ou « Retirer de l'accueil », pour
+    toute la maison (« Personnaliser » sur l'Accueil reste le choix d'un écran). Seule la liste `home`
+    de `home.json` change ; le fichier est réécrit comme pour les briques et les appareils
+    masqués (un seul écrivain à la fois, fichier temporaire puis renommage). Sans liste, retirer une carte en
+    écrit une : l'Accueil tel qu'il était, sans elle. La carte reste dans `cards`.
+    Journalisé (réglage `home.home`). `POST` / `DELETE /api/home/cards/{name}`.
+  - Suites prévues (#343) : les outils MCP.
+- `people` (facultatif) : **l'accueil d'une personne**. Quand Moli la reconnaît (connexion,
+  Cloudflare Access), elle ouvre l'application sur sa page : ce dont elle se sert, en gros boutons,
+  et rien d'autre. Les autres gardent l'Accueil de la maison ; elle aussi, par « Voir toute la
+  maison » en bas de sa page (`#/accueil`).
+
+  ```json
+  "people": {
+    "alex": {
+      "name": "Alex",
+      "menu": ["salon", "pieces"],
+      "page": [
+        { "kind": "buttons", "items": [
+          { "point": "tuya:…/switch_1", "name": "Guirlande", "icon": "pine" },
+          { "page": "salon", "name": "Télé", "icon": "tv" },
+          { "point": "scenes:maison/scene", "value": "soiree", "name": "Soirée", "icon": "fire" },
+          { "off": ["hue:…", "lumieres:…"], "name": "Tout éteindre en bas" } ] },
+        { "kind": "light", "title": "En bas", "name": "Salon", "icon": "sofa-outline", "lights": ["hue:…", "z2m:…"] },
+        { "kind": "lights", "items": [{ "id": "hue:…", "name": "Entrée", "icon": "door" }] },
+        { "kind": "climate", "id": "clim-salon:…", "name": "Salon" },
+        { "kind": "warmth", "title": "Chauffage" }
+      ]
+    }
+  }
+  ```
+
+  - La clé est l'identifiant de la personne (`data/people.json`). `name` : le prénom de la
+    salutation (sinon celui de sa fiche).
+  - `menu` : ses onglets, dans l'ordre, après Accueil. Le menu reste court tant qu'elle est sur ces
+    pages-là ; ailleurs (« Voir toute la maison »), celui de la maison revient. Sans `menu`, le menu
+    de la maison partout.
+  - `page` : ses blocs, dans l'ordre, chacun avec un `title` facultatif au-dessus. `buttons` (un
+    point à basculer, un point à mettre à une `value`, une `page` à ouvrir, ou des lumières à
+    éteindre ensemble, `off`) ; `light` (les lampes d'une pièce comme une seule : marche, intensité,
+    « Blanc » et « Blanc doux » toujours visibles, couleurs sauf avec `"colors": false`) ; `lights`
+    (les tuiles de l'Accueil, `also` compris) ; `climate` (la clim, sans les coûts ni les mesures) ;
+    `warmth` (« Plus chaud, moins chaud », si `favorites.warmth`).
+  - « Blanc » met **toutes** les lampes de `lights` à 4000 K et à pleine intensité, allumées ou
+    non : aucune ne garde la couleur d'avant. Les lampes injoignables sont laissées de côté.
+  - Fumée, fuite d'eau et alarme restent en haut de la page : on ne peut pas les en retirer.
+  - `#/ecran/<id>` montre la page de quelqu'un à un autre membre du foyer, pour la régler avant de
+    la lui donner. Un **invité** ne reçoit que la sienne.
+  - Un bloc inconnu est ignoré et dit dans le journal de Moli et par `moli-os check-config`.
 - `live_outside` (facultatif, `true`) : le direct des caméras aussi **hors de la maison** (carte « Devant la porte » de l'accueil, visionneuse des caméras). Seulement si la maison a ouvert le port WebRTC de ses caméras vers Internet (Frigate : redirection du port 8555 TCP et UDP, et l'adresse publique dans `go2rtc.webrtc.candidates`) : sans lui, le direct échouerait après 15 s et retomberait sur les images. Le port ne sert que les flux négociés par Moli (même contrôle que les images : pas d'invité, pièce protégée derrière le code). Le passé reste à la maison.
 - `scenes` : les scènes de la maison (`[[scene]]` dans `moli.toml`, voir [pilotes.md](pilotes.md))
   montrées sur l'Accueil, sous les lumières, dans cet ordre : nom, icône et couleurs de la pastille.
@@ -175,6 +330,9 @@ telles que les appareils les nomment).
   carte, qui remplace alors la carte « box » d'avant : une seule carte par box.
 - `themes` et `theme` : les thèmes de la maison et celui qu'un nouvel écran prend (voir
   « Les thèmes » ci-dessous).
+- `bricks` (facultatif) : `{ "off": ["plan", "voix"] }`, les briques éteintes pour toute la
+  maison (voir « Les briques de la maison » plus haut). Écrit par la carte de Système ; un mot
+  inconnu est ignoré.
 - `menu` (facultatif) : le menu qu'un écran prend tant qu'il n'a rien choisi,
   `{ "position": "bottom", "shape": "floating", "order": ["salon", "plan"] }` ; `position` parmi
   `left`, `right`, `top`, `bottom`, `shape` parmi `classic`, `compact`, `floating`, `order` les
@@ -261,6 +419,11 @@ change, jour et nuit séparément ; le reste vient de Porcelaine ou de Nuit.
 
 ## Bibliothèques partagées (`web/src/maison/lib/`)
 
+- `tv.js` : la télé de la page Salon. Nom de l'appli à l'écran (la liste de la télé, sinon
+  les paquets Android connus, sinon « une application »), et ce qu'elle montre en quelques
+  mots pour la carte « Télécommande » de l'Accueil (appli et titre, en pause ou non).
+  Quand la maison a plus d'une télé (appareils à touches, plus celle de `salon.tv`), la carte
+  dit laquelle elle commande : « Télécommande · Salon », la pièce de la télé, sinon son nom.
 - `capabilities.js` : droits d'écriture par point et disponibilité, choix réellement
   proposés, plages numériques et arrondi sur le pas annoncé. Les limites du pilote
   priment ; les anciens contrats sans bornes gardent les replis des contrôles de
@@ -320,6 +483,27 @@ appareils changent. En tête : Moli contre HA (mémoire, processeur, taille, ré
 tendance des livraisons) lu dans `data/perf.jsonl`. Un nouveau pilote ou une nouvelle brique y
 apparaît sans toucher à la page.
 
+## La carte « Calendrier » (`ui/CalendarCard.svelte`)
+
+Dans Système, pour une maison dont le pilote `calendar` (`calendarPresent`, `lib/calendars.js`)
+déclare au moins un calendrier (fichier `.ics` ou adresse en ligne) ; sans calendrier déclaré, la
+carte ne s'affiche pas (le carnet de la famille et les fériés sont déjà sur les pages Calendrier et
+Famille) :
+les événements des calendriers et les jours fériés des douze mois à venir (`/api/calendars`),
+groupés par mois, d'abord les trois premiers mois puis tous sur demande. Une pastille par
+calendrier (légende en tête), « jour calme » sur un événement d'un calendrier `quiet` et sur un
+férié, « en cours » sur ce qui a commencé et n'est pas fini. Un calendrier illisible est dit
+avec sa raison. Lecture seule : ajouter un événement passe encore par le fichier `.ics`.
+
+**Le rappel de l'Accueil** (#375) : une pastille discrète après celles du moment (« Vacances de
+Noël dans 8 jours », « Demain : Noël (férié) », « Vacances de Noël, jusqu'au 3 janv. »,
+« Aujourd'hui : … ») pour le prochain événement qui a commencé ou arrive dans les **21 jours**
+(`reminder`, `reminderText`, `lib/calendars.js`). Par défaut, les jours fériés et les
+événements des calendriers `quiet` ; `home.json` › `reminders` choisit autrement :
+`["Vacances scolaires", "holidays"]` (les calendriers par leur nom, `holidays` pour les
+fériés), ou `false` pour aucun rappel. Lu à l'arrivée puis toutes les heures ; un invité ne
+lit pas les calendriers, il n'a pas de rappel.
+
 ## Programmations TaHoma en lecture seule
 
 La page TaHoma (`#/somfy`), accessible depuis Système, présente les jours, horaires et actions du catalogue
@@ -375,7 +559,10 @@ session ; `chrome --screenshot` ne rend jamais la main à cause du flux SSE.
   Le dessin (`ui/RadiatorTile.svelte`, calcul pur dans `lib/radiator.js`) : ses éléments se remplissent de
   chaleur et des volutes montent quand il chauffe (sonde de la pièce à plus de 0,2 °C sous la
   consigne, ou `running_state` à `heat`), à moitié quand il est à température, gris au repos ou à
-  l'arrêt, bleus et traversés d'un courant d'air pendant une aération (`valve_override`) ; une
+  l'arrêt, bleus et traversés d'un courant d'air pendant une aération (`valve_override`) ou une
+  pièce ouverte (`opening` : « Fenêtre ou porte ouverte · chauffage repris à la fermeture », ou la
+  chute de température, suivi du boost ou du maintien qui court encore et de son échéance, sans
+  **Reprendre le programme** : la fermeture le fait) ; une
   petite molette dit une vanne réglée à la main. En mots : ce qu'il fait, « 18,2° pour 19° », puis
   le prochain changement du programme (« Programme · 17° à 22:00 ») ou la fin du réglage à la main,
   avec **Reprendre le programme**, ou un boost (« Boost +2° · jusqu’à 15:30 ») ou une consigne
@@ -398,7 +585,33 @@ session ; `chrome --screenshot` ne rend jamais la main à cause du flux SSE.
   (au quart d'heure, entre ses voisines) ou se déplace aux flèches ; le jour part en lâchant (aux
   flèches : quand elles se reposent), par `act`. « Copier la semaine vers » écrit les sept jours dans
   une autre pièce, aux bornes de celle-ci, jour après jour, et s'arrête au premier ordre retenu
-  (pièce protégée : le code). L'onglet apparaît dès qu'un tel thermostat ou une pompe à chaleur existe.
+  (pièce protégée : le code). L'onglet apparaît dès qu'un tel thermostat, une pompe à chaleur ou une
+  source de chaleur existe.
+  Le calendrier de la maison (`ui/HouseCalendar.svelte`, dès que
+  `chauffage:maison` existe) tient **sa propre carte, en tête de la page** : le mode en cours
+  en pastilles (« Au calendrier » compris), sa durée et sa fin, **le programme en jeu** (le
+  calendrier des modes ne joue que si son programme — le `Calendrier` du moteur — est en jeu,
+  sinon la carte le dit), « aujourd'hui comme », et **la semaine en sept barres** : chaque jour
+  y est une barre de créneaux colorés par mode. Un clic sur un jour l'ouvre **heure par heure**
+  (des créneaux « heure + mode » au pas de 15 min, le premier à 00:00, « + » au milieu du plus
+  long, inséré à sa place — gris quand plus aucune plage ne peut le recevoir ; chaque jour
+  s'annonce aux lecteurs d'écran avec ses créneaux), et **« Appliquer à »** le reproduit sur
+  les autres jours cochés. Les types de journées
+  restent invisibles : chaque jour s'écrit comme son type de journée, en gardant son nom quand
+  aucun autre jour ne le joue (ou quand la forme convient), sinon un nom libre ou neuf — le
+  moteur refuse toujours l'écriture qui orphèlerait un type que la semaine joue, et la semaine
+  n'est écrite que complète : sur une maison neuve les jours non enregistrés prennent le type
+  qui vient d'être enregistré. **Chaque pièce garde sa semaine et son éditeur**, quel que soit
+  le programme en jeu — le calendrier de la maison écrit les semaines du calendrier du moteur,
+  pas celles réglées à la main des pièces.
+  **La source de chaleur** (`[[heating_source]]`, `chauffage:<id>`) : reconnue à ses points
+  (`demand`, `demanding`, `runtime_today`, `starts_today` : `isHeatSource` dans
+  `lib/capabilities.js`, jamais à son modèle, qui est traduit), elle a son propre type (`source`)
+  au lieu d'une prise. Elle n'est sur aucune carte de pièce, mais en tête de la page Chauffage, une
+  carte **en lecture seule** par source : en marche ou à l'arrêt, les pièces qui demandent, les
+  minutes de marche et les démarrages du jour, et si son relais est joignable. Aucun interrupteur :
+  un ordre à la main se battrait avec la régulation. Son relais (le membre de `chauffage:<id>`)
+  disparaît des pièces, comme les membres d'un luminaire.
   La **courbe** (`ui/ValveChart.svelte`, calcul pur dans `lib/valve-history.js`) trace, sur 6 h, 24 h
   ou 7 j, la température mesurée, la consigne et ce que demande la table horaire, sur une même
   échelle, d'après `/api/history`. Lecture seule. La table tracée est celle d'aujourd'hui : le hub

@@ -29,10 +29,10 @@ use tokio_util::sync::CancellationToken;
 
 pub use check::{Abilities, Check, Level, Problem, check, describe};
 pub use model::{
-    Author, Automation, Channel, DayNight, Edge, Graph, Mode, Node, Op, Rule, Step, SunEvent,
-    Version, minutes_of,
+    Author, Automation, Channel, DayNight, Edge, FromPoint, Graph, Mode, Node, Op, Rule,
+    SPOKEN_KEYS, Step, SunEvent, Version, known_value, minutes_of, templated,
 };
-pub use run::{Live, Run, RunStatus, StepLog, StepStatus};
+pub use run::{Live, Run, RunStatus, StepLog, StepStatus, resolve};
 
 /// `[automations]` in moli.toml.
 #[derive(Clone, Debug, Deserialize)]
@@ -77,6 +77,10 @@ pub trait Writer: std::fmt::Debug + Send + Sync + 'static {
 pub struct Actor {
     /// A person in a dashboard human session (PIN).
     pub human: bool,
+    /// The owner's administration agent (an admin key on MCP): it may
+    /// approve and switch on like a person, but it never typed the house's
+    /// code, so what wants the code stays a person's.
+    pub admin: bool,
     pub author: Author,
 }
 
@@ -84,6 +88,10 @@ impl Actor {
     /// Where the change came from, for the hub's journal.
     #[must_use]
     pub fn origin(self) -> Origin {
+        // The admin key is only ever presented on MCP.
+        if self.admin && !self.human {
+            return Origin::Mcp;
+        }
         match (self.human, self.author) {
             (true, _) | (false, Author::Human) => Origin::Ui,
             (false, Author::Assistant) => Origin::Assistant,
@@ -95,6 +103,9 @@ impl Actor {
     /// Who, in words a person reads in the journal or a notice.
     #[must_use]
     pub fn who(self) -> String {
+        if self.admin && !self.human {
+            return tr!("moteur.qui.agent_admin");
+        }
         match (self.human, self.author) {
             (true, _) | (false, Author::Human) => tr!("moteur.qui.personne"),
             (false, Author::Assistant) => tr!("moteur.qui.moli"),
@@ -122,6 +133,11 @@ pub enum AutomationError {
     /// code_each_time`): approving it, or switching it on, wants it typed now.
     #[error("the house's code is needed to approve this automation")]
     CodeNeeded,
+    /// One of its orders goes to what opens the way into the house (a
+    /// lock, a garage door, a gate): an admin agent may not approve it
+    /// unless the house allows it (`[mcp.admin] openings`).
+    #[error("{}", tr!("moteur.refus.ouverture"))]
+    OpeningNeedsPerson,
     #[error("cannot save: {0}")]
     Io(String),
 }
@@ -323,6 +339,11 @@ impl Automations {
         self.0.hub.writable_points("push")
     }
 
+    /// The same phones, notified so that the app opens (`push_alert`).
+    pub(crate) fn phones_alert(&self) -> Vec<moli_core::PointId> {
+        self.0.hub.writable_points("push_alert")
+    }
+
     /// Every point that sends a written message (Telegram `notify`).
     pub(crate) fn messengers(&self) -> Vec<moli_core::PointId> {
         self.0.hub.writable_points("notify")
@@ -339,6 +360,36 @@ impl Automations {
     /// `check` with abilities computed once (a list checks every automation).
     pub fn check_with(&self, graph: &Graph, can: Abilities) -> Check {
         let mut c = check(graph, &self.0.hub, can);
+        // A value the model never reads (a phone's position) is not copied
+        // elsewhere either, where it could read it.
+        if let Some(writer) = self.writer() {
+            for node in &graph.nodes {
+                let (set, rules) = match &node.step {
+                    Step::Set { value, .. } => (Some(value), &[][..]),
+                    Step::If { rules, .. } => (None, &rules[..]),
+                    Step::WaitFor { rule, .. } => (None, std::slice::from_ref(rule)),
+                    _ => continue,
+                };
+                let private = set
+                    .into_iter()
+                    .chain(rules.iter().filter_map(|r| match r {
+                        Rule::State { value, .. } => Some(value),
+                        _ => None,
+                    }))
+                    .filter_map(FromPoint::of)
+                    .any(|from| {
+                        from.points()
+                            .any(|p| writer.withholds(p.rsplit('/').next().unwrap_or_default()))
+                    });
+                if private {
+                    c.problems.push(Problem {
+                        node: Some(node.id.clone()),
+                        level: Level::Error,
+                        message: tr!("moteur.verif.source_privee"),
+                    });
+                }
+            }
+        }
         let uses_sun = graph.nodes.iter().any(|n| {
             matches!(n.step, Step::AtSun { .. })
                 || matches!(&n.step, Step::If { rules, .. } if rules.iter().any(|r| matches!(r, Rule::Sun { .. })))
@@ -414,6 +465,13 @@ impl Automations {
         }
         a.name = tidy_name(&a.name);
         tidy(&mut a.graph)?;
+        let begun = self
+            .0
+            .hub
+            .changes()
+            .begin(by.origin(), Some(&by.who()))
+            .await;
+        let previous = self.history_view(&a.id);
         let (saved, changed_logic, before) = {
             let mut list = self.0.list.write().unwrap_or_else(PoisonError::into_inner);
             let existing = list.iter().position(|x| x.id == a.id && !a.id.is_empty());
@@ -469,6 +527,12 @@ impl Automations {
         }
         self.persist().await?;
         self.changed(&saved.id);
+        let previous = if before.is_some() {
+            previous
+        } else {
+            serde_json::Value::Null
+        };
+        self.record_change(&begun, &saved.id, previous, history_view(&saved));
         let change = if before.is_some() {
             AutomationChange::Updated
         } else {
@@ -501,9 +565,14 @@ impl Automations {
 
     /// The audit trail: every change, who made it, which version.
     fn journal(&self, a: &Automation, change: AutomationChange, by: Actor) {
+        self.journal_as(a, change, by, by.who());
+    }
+
+    /// [`Automations::journal`], under a name of its own (an admin agent's).
+    fn journal_as(&self, a: &Automation, change: AutomationChange, by: Actor, who: String) {
         self.0.hub.record_automation(
             by.origin(),
-            Some(by.who()),
+            Some(who),
             &a.id,
             &a.name,
             change,
@@ -547,9 +616,56 @@ impl Automations {
         by: Actor,
         code_typed: bool,
     ) -> Result<Automation, AutomationError> {
-        if !by.human {
+        self.approve_as(id, fingerprint, by, code_typed, by.who())
+            .await
+    }
+
+    /// The owner's administration agent `name` approves the version
+    /// `fingerprint` and switches it on: journaled under its name (« name
+    /// (admin) »), and the house hears it. Never with the code: an
+    /// automation with an order that wants it each time is refused
+    /// ([`AutomationError::CodeNeeded`]), a person approves it.
+    ///
+    /// Nor, unless `openings` (`[mcp.admin] openings = true`), one with an
+    /// order to what opens the way into the house: an approved automation
+    /// passes the guard, so it would open what the admin key may not
+    /// ([`AutomationError::OpeningNeedsPerson`]).
+    pub async fn approve_as_admin(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        name: &str,
+        openings: bool,
+    ) -> Result<Automation, AutomationError> {
+        if !openings
+            && let Some(current) = self.get(id)
+            && current.fingerprint() == fingerprint
+            && self.reaches_an_opening(&current.graph)
+        {
+            return Err(AutomationError::OpeningNeedsPerson);
+        }
+        let by = Actor {
+            human: false,
+            admin: true,
+            author: Author::Agent,
+        };
+        let who = tr!("moteur.qui.admin_nomme", nom = name);
+        self.approve_as(id, fingerprint, by, false, who).await
+    }
+
+    async fn approve_as(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        by: Actor,
+        code_typed: bool,
+        who: String,
+    ) -> Result<Automation, AutomationError> {
+        if !by.human && !by.admin {
             return Err(AutomationError::NeedsHuman);
         }
+        // Never typed by an agent, whatever the caller says.
+        let code_typed = code_typed && by.human;
         let current = self.get(id).ok_or(AutomationError::Unknown)?;
         if current.fingerprint() != fingerprint {
             return Err(AutomationError::Conflict);
@@ -579,8 +695,37 @@ impl Automations {
         self.stop_holds(id);
         self.persist().await?;
         self.changed(id);
-        self.journal(&a, AutomationChange::Approved, by);
+        self.journal_as(&a, AutomationChange::Approved, by, who.clone());
+        if !by.human {
+            self.tell(
+                &a,
+                tr!("moteur.notice.valide_admin_titre", nom = a.name, qui = who),
+                tr!("moteur.notice.valide_admin"),
+            );
+        }
         Ok(a)
+    }
+
+    /// Whether one of its orders (`set`, whatever its value, or `toggle`)
+    /// goes to a lock, a garage door or a gate (the guard's own reading of
+    /// a device: its points, its names).
+    #[must_use]
+    pub fn reaches_an_opening(&self, graph: &Graph) -> bool {
+        let hub = &self.0.hub;
+        graph.nodes.iter().any(|node| {
+            let (Step::Set { point, .. } | Step::Toggle { point }) = &node.step else {
+                return false;
+            };
+            let Some((device, _)) = PointId::from(point.as_str()).split() else {
+                return false;
+            };
+            hub.describe(&device).is_some_and(|(found, label)| {
+                let names: Vec<&str> = std::iter::once(&*found.native_name)
+                    .chain(label.name.as_deref())
+                    .collect();
+                moli_runtime::opener(&names, &found.points) != moli_runtime::Opener::None
+            })
+        })
     }
 
     /// Whether one of its orders wants the house's code each time: a `set`
@@ -589,9 +734,13 @@ impl Automations {
     pub fn wants_code(&self, graph: &Graph) -> bool {
         let hub = &self.0.hub;
         graph.nodes.iter().any(|node| match &node.step {
+            // Unknown until it runs (read from a point, built from `{{…}}`):
+            // the code if the point wants it for any value.
             Step::Set { point, value } => hub.wants_code(
                 &PointId::from(point.as_str()),
-                Some(&moli_core::Value::from_json(value)),
+                known_value(point, value)
+                    .map(moli_core::Value::from_json)
+                    .as_ref(),
             ),
             Step::Toggle { point } => hub.wants_code(&PointId::from(point.as_str()), None),
             _ => false,
@@ -665,6 +814,13 @@ impl Automations {
             .ok_or(AutomationError::Unknown)?
             .approved_version
             .ok_or_else(|| AutomationError::Invalid("no approved version".into()))?;
+        let begun = self
+            .0
+            .hub
+            .changes()
+            .begin(by.origin(), Some(&by.who()))
+            .await;
+        let previous = self.history_view(id);
         let a = self.update(id, |a| {
             a.mode = version.mode;
             a.graph = version.graph;
@@ -672,6 +828,7 @@ impl Automations {
         self.stop(id);
         self.persist().await?;
         self.changed(id);
+        self.record_change(&begun, id, previous, history_view(&a));
         self.journal(&a, AutomationChange::Restored, by);
         Ok(a)
     }
@@ -680,6 +837,80 @@ impl Automations {
         if !by.human {
             return Err(AutomationError::NeedsHuman);
         }
+        self.remove(id, by).await
+    }
+
+    /// Keeps the change in the hub's history of configuration changes.
+    fn record_change(
+        &self,
+        begun: &moli_runtime::changes::Begun,
+        id: &str,
+        before: serde_json::Value,
+        after: serde_json::Value,
+    ) {
+        let target = moli_runtime::changes::Target::Automation { id: id.to_owned() };
+        self.0.hub.changes().record(begun, target, before, after);
+    }
+
+    /// What the history of changes keeps of an automation (`null`: none).
+    #[must_use]
+    pub fn history_view(&self, id: &str) -> serde_json::Value {
+        if id.is_empty() {
+            return serde_json::Value::Null;
+        }
+        self.get(id)
+            .map_or(serde_json::Value::Null, |a| history_view(&a))
+    }
+
+    /// « Défaire »: puts an automation back as the history says it was
+    /// (`before`, as [`Automations::history_view`] gives it). `null`: it did
+    /// not exist, so it goes, but only one nobody approved: a person deletes
+    /// the others. One that is gone comes back as a new draft. Saving never
+    /// approves: what it puts back runs only if it is the very version a
+    /// person approved (as any save of that version would).
+    pub async fn put_back(
+        &self,
+        id: &str,
+        before: &serde_json::Value,
+        by: Actor,
+    ) -> Result<(), AutomationError> {
+        if before.is_null() {
+            let approved = self
+                .get(id)
+                .ok_or(AutomationError::Unknown)?
+                .approved
+                .is_some();
+            if approved && !by.human {
+                return Err(AutomationError::NeedsHuman);
+            }
+            return self.remove(id, by).await;
+        }
+        let old: Automation = serde_json::from_value(before.clone())
+            .map_err(|e| AutomationError::Invalid(format!("not an automation: {e}")))?;
+        let a = match self.get(id) {
+            Some(mut a) => {
+                a.name = old.name;
+                a.mode = old.mode;
+                a.graph = old.graph;
+                a.note = old.note;
+                a
+            }
+            None => Automation {
+                id: String::new(),
+                ..old
+            },
+        };
+        self.save(a, by).await.map(|_| ())
+    }
+
+    async fn remove(&self, id: &str, by: Actor) -> Result<(), AutomationError> {
+        let begun = self
+            .0
+            .hub
+            .changes()
+            .begin(by.origin(), Some(&by.who()))
+            .await;
+        let previous = self.history_view(id);
         let gone = {
             let mut list = self.0.list.write().unwrap_or_else(PoisonError::into_inner);
             let i = list
@@ -693,6 +924,7 @@ impl Automations {
         self.stop(id);
         self.persist().await?;
         self.changed(id);
+        self.record_change(&begun, id, previous, serde_json::Value::Null);
         self.journal(&gone, AutomationChange::Deleted, by);
         Ok(())
     }
@@ -833,6 +1065,18 @@ impl Automations {
 }
 
 /// A name as saving stores it: trimmed, 80 characters at most.
+/// What the history of changes keeps of an automation: what an undo puts
+/// back (never its approval, its author or whether it is on).
+#[must_use]
+pub fn history_view(a: &Automation) -> serde_json::Value {
+    serde_json::json!({
+        "name": a.name,
+        "mode": a.mode,
+        "graph": a.graph,
+        "note": a.note,
+    })
+}
+
 pub fn tidy_name(name: &str) -> String {
     name.trim()
         .chars()
@@ -864,10 +1108,24 @@ pub fn tidy(graph: &mut Graph) -> Result<(), AutomationError> {
     for n in &mut graph.nodes {
         n.id = n.id.chars().take(40).collect();
         match &mut n.step {
-            Step::Notify { title, message, .. } => {
+            Step::Notify {
+                title,
+                message,
+                image,
+                ..
+            } => {
                 cut(message);
                 if let Some(t) = title {
                     cut(t);
+                }
+                // A device id, never a text: an empty one is no image.
+                if image.as_deref().is_some_and(|c| c.trim().is_empty()) {
+                    *image = None;
+                }
+                if let Some(c) = image
+                    && c.chars().count() > 200
+                {
+                    *c = c.chars().take(200).collect();
                 }
             }
             Step::Write { prompt } => cut(prompt),

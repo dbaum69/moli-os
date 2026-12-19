@@ -17,8 +17,11 @@ timezone = "Europe/Paris"
 # devices are read, history kept, automations run, but no order is sent;
 # each one is journaled, refused as « mirror ». Leave out of its drivers
 # those that hold a device's only connection (Tuya) or a bot's only
-# listener (Telegram).
+# listener (Telegram). Connecting an account (sign_in) still goes through.
 # mirror = true
+# Devices a mirror still commands, on purpose (one speaker to try
+# announcements on); the rest of the house stays the real one's:
+# mirror_except = ["alexa:G0…"]
 # History keeps every change for history_days (30 by default). These points
 # are also kept for ever as hourly statistics (average, lowest, highest):
 # winters compared with the last ones. `moli-os history import` adds the
@@ -37,6 +40,23 @@ timezone = "Europe/Paris"
 # aud = "<application audience tag>"
 # known_only = false
 
+# Other ways in from outside the house, declared (docs/SECURITY-MODEL.md).
+# Nothing declared: the home network as before. What comes in through them
+# is refused what stays at home (agents over MCP, machines, satellites, the
+# installation, integrations' setup, keys, the house's code).
+# vpn: subnets of a VPN (WireGuard, Tailscale…): the household, from outside.
+# proxies: addresses of reverse proxies (this machine or the home network):
+# what they relay is a stranger's until a person signs in with a password,
+# known by the client address the proxy adds last to X-Forwarded-For. Add the
+# public name to allowed_hosts. Everything from a proxy's address is from
+# outside, whatever headers it carries; the proxy must add X-Forwarded-For
+# (nginx: proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;).
+# A public subnet or proxy is refused, a subnet is written with its network
+# address, and 127.0.0.1 cannot be both a proxy and [server.access]'s tunnel.
+# [server.remote]
+# vpn = ["10.6.0.0/24", "100.64.0.0/10"]
+# proxies = ["127.0.0.1"]
+
 # Guard: where and when agents (MCP), scripts (API) and the CLI must ask a
 # human (approval from the dashboard). The household in the dashboard is
 # obeyed without a code (dashboard = "trusted", the default: the home network
@@ -50,6 +70,8 @@ timezone = "Europe/Paris"
 # dashboard = "trusted"
 # protected_rooms = ["Chambre", "Chambre des enfants"]
 # protected_devices = ["z2m:0x00124b0000aa0013"]   # whatever their room
+# protected_points = ["z2m:0x00124b0000aa0014/state_l2"]   # one value only (a strip's outlet)
+# notify_images = ["frigate:allee"]   # protected-room cameras whose image may go with a message
 #
 # [guard.quiet_hours]
 # from = "21:00"
@@ -61,11 +83,27 @@ timezone = "Europe/Paris"
 # gone from both: not listed, not callable. Humans only, like [guard].
 # [mcp]
 # disabled_tools = ["camera_snapshot"]   # no camera image leaves through an agent
+#
+# The owner's admin agent (a key made by `moli-os admin-key new <name>`) may
+# approve automations and held orders, never what wants the house's code.
+# Opening a lock, a garage door or a gate stays a person's, neither a held
+# order nor an automation acting on one, unless:
+# [mcp.admin]
+# openings = true
+
+# The remote connector: Claude, ChatGPT… reach the house from the Internet
+# with a grant a person gives in the dashboard (System page, Connectors card),
+# behind the house's tunnel or proxy (docs/components/connecteur.md).
+# [mcp.remote]
+# url = "https://home.example/connector/mcp"
+# max_days = 365
 
 # Energy: cumulative counters (Wh or kWh) become kWh and cost per hour,
 # kept forever in data/energy.db. Roles: grid (billed: the reference),
-# total (whole home, fine), circuit (part of the total).
+# total (whole home, fine), circuit (part of the total). Plugs that measure
+# their draw are added by themselves as appliances (`auto-<device id>`).
 # [energy]
+# auto_plugs = false     # to keep to the meters written here
 # [energy.tariff]
 # period = "z2m:linky/active_register_tier_delivered"
 # prices = { "HP" = 0.17, "HC" = 0.14 }
@@ -166,6 +204,7 @@ timezone = "Europe/Paris"
 # room = "Salon"
 # bulbs = ["hue:…", "hue:…"]
 # power = "tuya:…/switch_1"
+# group = "z2m:group-1"   # a Zigbee2MQTT group of exactly these bulbs: one order for all
 
 # The weather outside (dehors:meteo): for each meaning, the fresh measure of
 # the first station, else the fresh forecast, else the latest value known.
@@ -192,12 +231,21 @@ timezone = "Europe/Paris"
 # azimuth = 180                 # where the façade looks, clockwise from north
 
 # Heating: a room's own thermostat on the room's sensor (docs/components/pilotes.md,
-# « Chauffage »), as instance chauffage, one device per room.
+# « Chauffage »), as instance chauffage, one device per room, and the heat source
+# its demand starts.
 # [[heating]]
 # id = "bureau"                         # stable: chauffage:bureau
 # name = "Bureau"
 # sensor = "z2m:0x…/temperature"
 # valves = ["z2m:0x…/occupied_heating_setpoint"]
+# regulation = "shift"                  # or "force", or "none"
+# An open window or door: the room stops asking for heat for a while.
+# openings = ["z2m:0x…/contact"]        # optional: read-only contacts (true: closed)
+# opening_delay = 60                    # seconds open before acting
+# auto_opening = false                  # true: a fast drop of the sensor is an open window
+# auto_opening_drop = 3.0               # °C per hour, smoothed
+# auto_opening_max = 30                 # minutes at most, then the room resumes
+# opening_action = "off"                # the valves' lowest, or a setpoint in °C (never over theirs)
 #
 # The house's programmes: a week per programme in each room, and chauffage:maison
 # (programme, today_as, system_mode, away) to choose the one every room plays.
@@ -206,6 +254,18 @@ timezone = "Europe/Paris"
 # away = "personnes:maison/everyone_away"              # optional: true when nobody is home
 # away_delay = 30                                      # minutes of absence before acting
 # away_mode = "off"                                    # "off" (frost guard) or a programme's name
+#
+# The heat source the rooms' demand starts (chauffage:<id>, read-only).
+# [[heating_source]]
+# id = "chaudiere"              # device chauffage:chaudiere, never rename
+# name = "Chaudière"
+# switch = "zwave:…/on"         # the relay: a writable on/off point
+# rooms = []                    # empty: every [[heating]] room
+# min_rooms = 1                 # rooms asking before it starts
+# delay = 0                     # seconds of demand before starting (0 to 3600)
+# min_on = 5                    # minutes, against short cycling (0 to 120)
+# min_off = 5
+# keepalive = 15                # minutes: the state sent again, even unchanged (0: never; up to 240)
 
 # Zigbee, through an existing Zigbee2MQTT bridge.
 [[driver]]
@@ -356,6 +416,44 @@ base_topic = "zigbee2mqtt"
 # full_percent = 90            # memory, disk or storage above this: a problem
 # backup_hours = 26            # no successful backup for this long: a problem
 
+# La voiture (son API officielle) : batterie, autonomie, recharge, puissance,
+# portes, mode vigie — en lecture seule pour l'instant (les voitures récentes
+# refusent les commandes non signées ; les commandes signées arriveront dans
+# une version prochaine). Le compte
+# se connecte une fois depuis le tableau de bord, réservé au propriétaire
+# (formulaire Tesla, code de la maison requis : l'adresse affichée s'y colle) ;
+# le jeton de rafraîchissement vit au coffre chiffré, jamais dans un fichier ;
+# la déconnexion l'efface du coffre.
+#
+# Le client public partagé de Tesla n'existe plus (2026) : une application
+# personnelle est requise. Crée-la sur developer.tesla.com (permissions
+# openid, offline_access, user_data, vehicle_device_data),
+# enregistre-y une URI de redirection (par ex. https://example.com/moli-tesla —
+# la page n'a pas besoin d'exister : c'est l'adresse qui porte le code), puis
+# dépose ses identifiants au coffre : moli-os secrets set tesla client_id et
+# moli-os secrets set tesla client_secret (valeurs par un tube).
+# [[driver]]
+# id = "tesla"
+# kind = "tesla"
+#
+# [driver.options]
+# api_host = "fleet-api.prd.eu.vn.cloud.tesla.com" # l'API (Europe) ; Amérique du Nord / Asie : fleet-api.prd.na.vn.cloud.tesla.com, Chine : api.tesla.cn
+# auth_host = "auth.tesla.com"                     # la connexion et le point de jeton
+# redirect_uri = "https://example.com/moli-tesla"  # l'URI enregistrée sur l'application (obligatoire, identique)
+# partner_domain = "example.com"                   # domaine public des origines autorisées, hébergeant la clé publique Tesla (défaut : l'hôte de redirect_uri)
+# poll_charging_s = 300                            # lecture complète pendant la recharge
+# poll_idle_s = 600                                # éveillée et au repos (branchée sans charge y compris)
+# poll_asleep_s = 3600                             # endormie
+
+# Segway Navimow robotic mowers, through Navimow's cloud. Signed in from the dashboard (System → Navimow
+# account); needs the master key (the session is kept in the vault). See integrations/navimow/onboarding.md.
+# [[driver]]
+# id = "navimow"
+# kind = "navimow"
+#
+# [driver.options]
+# poll_secs = 30
+
 # Moli, l'assistant (API compatible OpenAI). Clé : <source> | moli-os secrets set assistant api_key
 # [assistant]
 # model = "gpt-4.1-mini"
@@ -366,6 +464,7 @@ base_topic = "zigbee2mqtt"
 # local_speech = "127.0.0.1:10200"              # Piper (Wyoming), repli de la voix ; "" = aucun
 # local_voice = "fr_FR-siwis-medium"
 # local_listen = "127.0.0.1:10300"              # Whisper (Wyoming), repli de l'écoute ; "" = aucun
+# receipts_model = ""             # lecture des tickets de caisse (un modèle qui voit les images) ; "" = model
 
 # Plusieurs fournisseurs, chacun avec le niveau de données le plus sensible qu'il peut recevoir
 # (1 = un modèle chez soi, 2 = un cloud qui ne voit que la structure pseudonymisée, 3 = un cloud libre).
@@ -386,9 +485,26 @@ base_topic = "zigbee2mqtt"
 # chat = "local"        # la conversation (obligatoire avec des fournisseurs)
 # # voice, builder : le même fournisseur que chat pour l'instant
 # # audit = "…"         # tâches lourdes sans donnée de la maison (utilisé plus tard)
+# # receipts = "…"      # lecture des tickets de caisse du Cellier (un modèle qui voit les images ; niveau 1
+#                       # seulement) ; absent = le fournisseur de chat
 
-# Native Matter: production attestation roots, pairing code only in encrypted vault.
-# See integrations/matter/README.md (IP / multi-admin; no Bluetooth commissioning).
+# Le Cellier : la liste de courses du foyer et la comparaison des drives (dormant sans cette section).
+# Moli ne connaît aucune enseigne d'avance : la maison liste les siennes. Sans enseigne, la liste de
+# courses marche, sans comparaison de prix. L'agent qui relève les prix a un adaptateur par enseigne
+# (skills/cellier/adapters/README.md).
+# [pantry]
+# [[pantry.chains]]
+# id = "drive-centre"   # le mot enregistré avec chaque fiche et chaque prix (a-z, 0-9, - et _)
+# name = "Drive du centre"
+# kind = "drive"        # drive : retrait en magasin, comparé ; online : livré, rattaché à un produit
+# site = "https://www.exemple.fr"
+
+# Native Matter: production attestation roots, fabric keys only in the encrypted vault.
+# Devices are added from the interface (Système → Ajouter un appareil → Matter), by their
+# code, with no restart: a new Thread device over the Bluetooth of the phone (Moli app on
+# Android) or browser (Chrome/Edge over https) that shows the page, given the Thread network
+# of the border router below.
+# See integrations/matter/README.md and thread.md.
 # Optional driver.options.udp_port = 5541 for a fixed UDP listener and scoped host firewall rule.
 # [[driver]]
 # id = "matter"
@@ -396,3 +512,4 @@ base_topic = "zigbee2mqtt"
 # [driver.options]
 # paa_roots = "/run/matter-trust/paa"
 # cd_roots = "/run/matter-trust/cd"
+# otbr = "192.168.1.x"   # OpenThread border router REST API (port 8081 by default): its active dataset

@@ -3,8 +3,10 @@
 //! - `/api/*`    REST (snapshot, commands, labels, journal, approvals, health)
 //! - `/api/energy` consumption and cost (headline figures, series)
 //! - `/api/weather` the forecast and the clouds seen from space
+//! - `/api/cellier` the pantry: shopping list, products, price comparison
 //! - `/api/assistant` Moli, the conversation that acts and picks what to show
 //! - `/api/automations` automations (graphs), their runs and Moli's drafts
+//! - `/api/changes` what agents and people changed in the configuration, and « Défaire »
 //! - `/api/events` server-sent events: a snapshot, then every change
 //! - `/api/session` human sessions (PIN) — what makes a click a human's
 //! - `/mcp`      Model Context Protocol (streamable HTTP) for any agent
@@ -15,41 +17,57 @@
 //! person Cloudflare Access let in through the tunnel).
 
 mod access;
+pub mod admin_key;
 mod assets;
 mod assistant;
 mod automations;
+mod calendars;
 mod caller;
+mod changes;
+pub mod connector;
+mod connector_http;
 mod directory;
+mod family;
 mod guard;
 mod integrations;
 mod limit;
 mod machines;
 mod mcp;
 mod overkiz;
+mod pantry;
 mod people;
 mod people_api;
+mod photos;
 mod whereabouts;
 
 pub use whereabouts::INSTANCE as PEOPLE_INSTANCE;
 pub mod airzone_setup;
 mod appli;
+mod bricks;
 pub mod device_setup;
+mod home_edit;
+pub mod home_layout;
+mod matter_admin;
+mod matter_pairing;
 mod outside;
 mod phones;
 mod plan;
+mod remote;
 mod rest;
 mod review;
 mod session;
 pub mod settings;
 mod sse;
 mod system;
+mod tesla_setup;
+mod vehicles;
 mod visibility;
 mod weather;
 
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{MethodRouter, get, post, put};
+use axum::routing::{MethodRouter, delete, get, post, put};
 use axum::{Extension, Router, middleware};
 use moli_history::History;
 use moli_runtime::Hub;
@@ -58,13 +76,16 @@ use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 
 pub use access::AccessConfig;
+pub use connector::ConnectorOptions;
 pub use plan::image_name_ok as plan_image_name_ok;
+pub use remote::{Net, RemoteConfig, home_only};
 
 /// A JSON request is small: orders, labels, a graph, a conversation turn.
 const BODY: usize = 256 * 1024;
 /// Recorded speech, a Home Assistant export.
 const BIG_BODY: usize = 4 * 1024 * 1024;
 pub use mcp::tool_names as mcp_tool_names;
+pub use mcp::{Scope as McpScope, scope_of as mcp_scope_of};
 pub use session::UiPin;
 
 /// The household's people (`data/people.json`, their sessions), shared by
@@ -133,27 +154,43 @@ pub struct Options {
     /// The Cloudflare Access application in front of the tunnel, whose
     /// signed assertions name the person (`[server.access]`).
     pub access: Option<AccessConfig>,
+    /// The ways in from outside the house the installation declares
+    /// (`[server.remote]`: VPN subnets, reverse proxies).
+    pub remote: RemoteConfig,
     /// A demo house (no real devices): anyone is let in, as a visitor
     /// (`[server] demo = true`).
     pub demo: bool,
     /// MCP tools the house switched off (`[mcp] disabled_tools`): neither
     /// listed nor callable, on `/mcp` as on `/mcp/readonly`.
     pub mcp_disabled_tools: Vec<String>,
+    /// `[mcp.admin] openings`: an admin key may approve a held order that
+    /// opens a lock, a garage door or a gate (off: a person does).
+    pub mcp_admin_openings: bool,
+    /// `[mcp.remote]`: an assistant reaches the house from the Internet with
+    /// a grant a person gave (connector.rs). None: no such route answers.
+    pub connector: Option<ConnectorOptions>,
     /// The household's people; none: opened from `home_path`'s folder.
     pub household: Option<Household>,
     /// The household's phones (the Moli app), when a `phones` driver runs.
     pub phones: Option<moli_phones::Gateway>,
+    /// The household's vehicles (Torque uploads, garage book), when a
+    /// `vehicles` driver runs.
+    pub vehicles: Option<moli_vehicles::Gateway>,
     /// The house's computers' Moli agents, when a host driver runs.
     pub machines: Option<moli_host::agents::Agents>,
     /// The sky over the house (forecast, satellite), when its position is
     /// known.
     pub weather: Option<moli_weather::Weather>,
+    /// The household's pantry (« Le Cellier »), when `[pantry]` is configured.
+    pub pantry: Option<moli_pantry::Pantry>,
     /// The house's time zone (IANA), as resolved at start: shown in
     /// `/api/system`.
     pub timezone: Option<String>,
     /// Explicit enabled cloud observers; no credentials.
     pub overkiz_cloud:
         std::collections::BTreeMap<moli_core::InstanceId, moli_overkiz::cloud::Config>,
+    /// The house's `calendar` drivers, read by `/api/calendars`.
+    pub calendars: Vec<(moli_core::InstanceId, Arc<moli_calendar::Calendar>)>,
 }
 
 /// Builds the complete HTTP application. Live streams end when `shutdown`
@@ -165,12 +202,16 @@ fn upload(
     max: usize,
     humans: &Arc<session::Sessions>,
 ) -> MethodRouter<Hub> {
-    route
-        .layer(DefaultBodyLimit::max(max))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(humans),
-            session::human_first,
-        ))
+    human_only(route.layer(DefaultBodyLimit::max(max)), humans)
+}
+
+/// An order only a person gives (checked before the body is read): a script
+/// or an agent is refused, whatever it claims.
+fn human_only(route: MethodRouter<Hub>, humans: &Arc<session::Sessions>) -> MethodRouter<Hub> {
+    route.layer(middleware::from_fn_with_state(
+        Arc::clone(humans),
+        session::human_first,
+    ))
 }
 
 /// The devices, their images, their printing.
@@ -181,6 +222,10 @@ fn device_routes() -> Router<Hub> {
         .route(
             "/api/devices/{id}/visibility",
             put(visibility::put).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/bricks/{id}",
+            put(bricks::put).layer(DefaultBodyLimit::max(256)),
         )
         .route("/api/devices/{id}/snapshot", get(rest::snapshot))
         .route("/api/devices/{id}/live", post(rest::live))
@@ -197,7 +242,8 @@ fn device_routes() -> Router<Hub> {
         )
 }
 
-/// The house's plan, its phones, its machines, the sky over it.
+/// The house's plan, its phones, its machines, the sky over it, its
+/// calendars.
 fn house_routes(humans: &Arc<session::Sessions>, options: &Options) -> Router<Hub> {
     // The host script writes it next to `home.json`.
     let infra = options
@@ -206,9 +252,34 @@ fn house_routes(humans: &Arc<session::Sessions>, options: &Options) -> Router<Hu
         .and_then(std::path::Path::parent)
         .map(|dir| dir.join("infra.json"));
     Router::new()
+        // Which of the house's cards the Accueil shows (home.json `home`).
+        .route(
+            "/api/home/cards/{name}",
+            human_only(post(home_edit::add).delete(home_edit::remove), humans),
+        )
         .merge(weather::routes(options.weather.clone()))
+        .merge(pantry::routes(options.pantry.clone(), humans))
+        // The family's chores, routines, meals, countdowns and own events.
+        .merge(family::routes(
+            Arc::new(family::Family::open(
+                options
+                    .home_path
+                    .as_deref()
+                    .and_then(std::path::Path::parent),
+            )),
+            humans,
+        ))
         .route("/api/infra", get(rest::infra))
         .layer(Extension(rest::InfraFile(infra)))
+        .route("/api/calendars", get(calendars::list))
+        .route(
+            "/api/calendars/online",
+            human_only(put(calendars::set_online), humans).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/agenda", get(calendars::agenda))
+        .layer(Extension(calendars::Calendars(Arc::new(
+            options.calendars.clone(),
+        ))))
         .route("/api/plan", get(plan::get).put(plan::put))
         .route(
             "/api/plan/images",
@@ -225,6 +296,18 @@ fn house_routes(humans: &Arc<session::Sessions>, options: &Options) -> Router<Hu
         // Under /api/mobile: behind Cloudflare Access like the dashboard
         // (/api/phones is the phones' own way in, Access lets it through).
         .route("/api/mobile/phones", get(phones::list))
+        // Torque's uploads carry the vehicle's token (Access lets
+        // /api/torque through, like /api/phones).
+        .route(
+            "/api/torque/{token}",
+            get(vehicles::torque)
+                .post(vehicles::torque)
+                .layer(DefaultBodyLimit::max(moli_vehicles::torque::MAX_LEN)),
+        )
+        .route("/api/vehicles", get(vehicles::list))
+        // The car's own screen (same token, same Access bypass as Torque).
+        .route("/api/car/{token}/dashboard", get(vehicles::dashboard))
+        .route("/api/car/{token}/action/{id}", post(vehicles::action))
         .route("/api/mobile/phones/{id}", put(phones::assign))
         .route("/api/phones/{id}", axum::routing::delete(phones::remove))
         .route(
@@ -239,6 +322,13 @@ fn house_routes(humans: &Arc<session::Sessions>, options: &Options) -> Router<Hu
         .route(
             "/api/people/{id}",
             put(people_api::update).delete(people_api::remove),
+        )
+        .route(
+            "/api/people/{id}/photo",
+            get(photos::get)
+                .put(photos::put)
+                .delete(photos::delete)
+                .layer(DefaultBodyLimit::max(photos::MAX)),
         )
         .route("/api/people/{id}/invite", post(people_api::invite))
         .route("/api/people/{id}/password", put(people_api::password))
@@ -299,8 +389,37 @@ fn people(
         demo: options.demo,
         people: persons.clone(),
         known_only: options.access.as_ref().is_some_and(|a| a.known_only),
+        remote: Arc::new(options.remote.clone()),
+        admin: (!options.demo).then(|| caller::AdminKeys {
+            hub: hub.clone(),
+            tries: Arc::new(limit::Limits::default()),
+        }),
     };
     (Arc::new(humans), gate, persons)
+}
+
+/// The energy: its readings, its prices, its series.
+fn energy_routes() -> Router<Hub> {
+    Router::new()
+        .route("/api/energy", get(rest::energy))
+        .route("/api/energy/price", put(rest::set_energy_price))
+        .route("/api/energy/prices", put(rest::set_energy_prices))
+        .route("/api/energy/series", get(rest::energy_series))
+}
+
+/// The history of configuration changes and « Défaire » (`changes`).
+fn changes_routes() -> Router<Hub> {
+    Router::new()
+        .route("/api/changes", get(changes::list))
+        .route("/api/changes/{id}/undo", post(changes::undo_change))
+        .route(
+            "/api/changes/sessions/{session}/undo",
+            post(changes::undo_session),
+        )
+        .route(
+            "/api/changes/points/{id}/restore",
+            post(changes::restore_point),
+        )
 }
 
 /// Moli: the conversation, the voice, its history and its settings.
@@ -348,6 +467,14 @@ fn assistant_routes() -> Router<Hub> {
             get(assistant::settings).put(assistant::set_settings),
         )
         .route("/api/assistant/key", put(assistant::set_key))
+        .route(
+            "/api/assistant/mascot",
+            get(assistant::mascot_appearance).put(assistant::set_mascot_appearance),
+        )
+        .route(
+            "/api/assistant/mascot/action",
+            post(assistant::mascot_action),
+        )
 }
 
 fn integration_routes(humans: &Arc<session::Sessions>, options: &Options) -> Router<Hub> {
@@ -388,7 +515,47 @@ fn integration_routes(humans: &Arc<session::Sessions>, options: &Options) -> Rou
             "/api/integrations/devices",
             upload(post(device_setup::install), 2048, humans),
         )
+        .route(
+            "/api/integrations/matter/pairings",
+            upload(post(matter_pairing::start), 4096, humans),
+        )
+        .route(
+            "/api/integrations/matter/pairings/{id}",
+            upload(
+                post(matter_pairing::round).delete(matter_pairing::cancel),
+                64 * 1024,
+                humans,
+            ),
+        )
+        .route(
+            "/api/integrations/tesla/{instance}",
+            get(tesla_setup::status),
+        )
+        .route(
+            "/api/integrations/tesla/{instance}/sign-in",
+            // The pasted callback address can be long (percent-encoded URL,
+            // capped at the point's 4000-char text limit).
+            upload(post(tesla_setup::sign_in), 4096, humans),
+        )
+        .route(
+            "/api/integrations/tesla/{instance}/sign-out",
+            upload(post(tesla_setup::sign_out), 1024, humans),
+        )
+        .route("/api/integrations/matter/nodes", get(matter_admin::nodes))
+        .route(
+            "/api/integrations/matter/nodes/{node_id}/fabrics",
+            get(matter_admin::fabrics),
+        )
+        .route(
+            "/api/integrations/matter/nodes/{node_id}/forget",
+            upload(post(matter_admin::forget), 1024, humans),
+        )
+        .route(
+            "/api/integrations/matter/nodes/{node_id}/fabrics/{fabric_index}/remove",
+            upload(post(matter_admin::remove_fabric), 1024, humans),
+        )
         .merge(overkiz::routes())
+        .layer(Extension(Arc::new(matter_pairing::Pairings::default())))
         .layer(Extension(device_setup::Setup(options.device_setup.clone())))
         .layer(Extension(airzone_setup::Setup(
             options.airzone_setup.clone(),
@@ -405,7 +572,7 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .as_deref()
         .and_then(std::path::Path::parent)
         .map(std::path::Path::to_path_buf);
-    let allowed = guard::AllowedHosts::new(&options.allowed_hosts);
+    let allowed = allowed_hosts(options);
     let (humans, gate, persons) = people(&hub, options);
     // Moli adds people through the same household the screens use.
     if let (Some(moli), Some(household)) = (&options.assistant, &options.household) {
@@ -433,10 +600,7 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .route("/api/home", get(rest::home))
         .merge(house_routes(&humans, options))
         .route("/api/system", get(system::system))
-        .route("/api/energy", get(rest::energy))
-        .route("/api/energy/price", put(rest::set_energy_price))
-        .route("/api/energy/prices", put(rest::set_energy_prices))
-        .route("/api/energy/series", get(rest::energy_series))
+        .merge(energy_routes())
         .merge(assistant_routes())
         .route(
             "/api/automations",
@@ -461,12 +625,17 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .route("/api/automations/{id}/run", post(automations::run))
         .route("/api/automations/{id}/test", post(automations::test))
         .route("/api/automations/{id}/restore", post(automations::restore))
+        .merge(changes_routes())
         .route("/api/events", get(sse::events))
-        .nest_service("/mcp", mcp::service(&hub, options, mcp::Route::Full))
+        .merge(connector_routes(&hub, options, &persons, &humans))
+        .nest_service(
+            "/mcp",
+            mcp::service(&hub, options, &persons, mcp::Route::Full),
+        )
         // Reads only: what an agent plugged in to look cannot change.
         .nest_service(
             "/mcp/readonly",
-            mcp::service(&hub, options, mcp::Route::ReadOnly),
+            mcp::service(&hub, options, &persons, mcp::Route::ReadOnly),
         )
         .fallback(assets::serve)
         .layer(Extension(shutdown))
@@ -480,6 +649,10 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .layer(Extension(assistant::Moli(options.assistant.clone())))
         .layer(Extension(automations::Autos(options.automations.clone())))
         .layer(Extension(phones::PhonesGate(options.phones.clone())))
+        .layer(Extension(vehicles::VehiclesGate(
+            options.vehicles.clone(),
+            Arc::default(),
+        )))
         .layer(Extension(appli::AppDir(data_dir)))
         .layer(Extension(Arc::new(appli::Handoffs::default())))
         .layer(Extension(humans))
@@ -494,6 +667,77 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .layer(compression())
         .layer(middleware::from_fn(guard::headers))
         .with_state(hub)
+}
+
+/// The hosts the house is called by; the assistants call it by the
+/// connector's own.
+fn allowed_hosts(options: &Options) -> guard::AllowedHosts {
+    let mut hosts = options.allowed_hosts.clone();
+    hosts.extend(options.connector.as_ref().and_then(ConnectorOptions::host));
+    guard::AllowedHosts::new(&hosts)
+}
+
+/// The remote connector (`[mcp.remote]`, connector.rs): its OAuth, its MCP
+/// (one service per scope), its page. Without the section, each answers 404.
+fn connector_routes(
+    hub: &Hub,
+    options: &Options,
+    persons: &Arc<people::People>,
+    humans: &Arc<session::Sessions>,
+) -> Router<Hub> {
+    // A demo house has no remote connector: nothing of it is anyone's.
+    let remote = options
+        .connector
+        .clone()
+        .filter(|_| !options.demo)
+        .and_then(|o| connector::Connectors::open(hub.clone(), persons.clone(), o))
+        .map(Arc::new);
+    if let Some(c) = &remote {
+        c.watch();
+    }
+    let connector_mcp = remote.as_ref().map(|c| {
+        Arc::new(connector::Level::ALL.map(|level| {
+            mcp::service(
+                hub,
+                options,
+                persons,
+                mcp::Route::Connector {
+                    scope: level.scope(),
+                    cameras: c.options.cameras,
+                    history_sql: c.options.history_sql,
+                },
+            )
+        }))
+    });
+    Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(connector_http::resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/connector/mcp",
+            get(connector_http::resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(connector_http::server_metadata),
+        )
+        .route("/oauth/register", post(connector_http::register))
+        .route("/oauth/authorize", get(connector_http::authorize))
+        .route("/oauth/token", post(connector_http::token))
+        .route("/connector/mcp", post(connector_http::mcp))
+        .route(
+            "/api/connectors",
+            get(connector_http::list).delete(connector_http::revoke_all),
+        )
+        .route(
+            "/api/connectors/claim",
+            human_only(post(connector_http::claim), humans),
+        )
+        .route("/api/connectors/suspended", put(connector_http::suspend))
+        .route("/api/connectors/{id}", delete(connector_http::revoke))
+        .layer(Extension(connector_http::Remote(remote)))
+        .layer(Extension(connector_http::Mcp(connector_mcp)))
 }
 
 /// Answers compressed, never audio: it hardly shrinks, and a voice streamed

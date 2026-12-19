@@ -80,6 +80,10 @@ pub struct Config {
     /// per room, no house device).
     #[serde(default)]
     pub heating_house: Option<moli_heating::House>,
+    /// The heat sources (a boiler's relay…) the rooms start, each its
+    /// device `chauffage:<id>`.
+    #[serde(default, rename = "heating_source")]
+    pub heating_sources: Vec<moli_heating::Source>,
     /// The home's own assistant (absent: no conversation in the dashboard).
     /// Its API key: `moli-os secrets set assistant api_key`.
     #[serde(default)]
@@ -87,6 +91,10 @@ pub struct Config {
     /// Automations: the house's position (sunrise, sunset).
     #[serde(default)]
     pub automations: moli_automation::Config,
+    /// The pantry, « Le Cellier » (absent: no shopping list). `[pantry]`,
+    /// even empty, switches it on; never in a demo house.
+    #[serde(default)]
+    pub pantry: Option<moli_pantry::Config>,
     /// The house's time zone, resolved once and given to every section.
     #[serde(skip)]
     pub zone: crate::timezone::Zone,
@@ -102,6 +110,66 @@ pub struct McpConfig {
     /// through an agent).
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// What an admin key (`moli-os admin-key`) may do beyond the default.
+    #[serde(default)]
+    pub admin: McpAdminConfig,
+    /// The remote connector: an assistant (Claude, ChatGPT…) reaches the
+    /// house from the Internet with a grant a person gives in the dashboard.
+    /// Absent: off.
+    #[serde(default)]
+    pub remote: Option<McpRemoteConfig>,
+}
+
+/// `[mcp.remote]` (docs/components/connecteur.md).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpRemoteConfig {
+    /// The connector's public address, `https://<host>/connector/mcp`,
+    /// behind the house's tunnel or proxy. Its host is allowed.
+    pub url: String,
+    /// The longest grant a person may give, in days.
+    #[serde(default = "McpRemoteConfig::default_max_days")]
+    pub max_days: u32,
+    /// More hosts an assistant may be sent back to after a grant
+    /// (`claude.ai` and `chatgpt.com` always may).
+    #[serde(default)]
+    pub redirect_hosts: Vec<String>,
+    /// `camera_snapshot` on the connector: the image leaves for the
+    /// assistant's provider (protected rooms stay refused).
+    #[serde(default)]
+    pub cameras: bool,
+    /// `history_sql` on the connector: all the history, without the rooms'
+    /// filter.
+    #[serde(default)]
+    pub history_sql: bool,
+}
+
+impl McpRemoteConfig {
+    fn default_max_days() -> u32 {
+        365
+    }
+
+    /// As the API takes it.
+    #[must_use]
+    pub fn options(&self) -> moli_api::ConnectorOptions {
+        moli_api::ConnectorOptions {
+            url: self.url.trim().to_owned(),
+            max_days: self.max_days,
+            redirect_hosts: self.redirect_hosts.clone(),
+            cameras: self.cameras,
+            history_sql: self.history_sql,
+        }
+    }
+}
+
+/// `[mcp.admin]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAdminConfig {
+    /// The admin agent may approve a held order that opens a lock, a
+    /// garage door or a gate. Off by default: a person approves those.
+    #[serde(default)]
+    pub openings: bool,
 }
 
 impl McpConfig {
@@ -119,6 +187,11 @@ impl McpConfig {
         }
         Ok(self.disabled_tools.clone())
     }
+
+    /// `[mcp.remote]`, as the API takes it.
+    pub fn connector(&self) -> Option<moli_api::ConnectorOptions> {
+        self.remote.as_ref().map(McpRemoteConfig::options)
+    }
 }
 
 /// Where and when agents need a human's approval. Edited by humans only:
@@ -131,6 +204,10 @@ pub struct GuardConfig {
     /// Devices (ids) needing approval whatever their room.
     #[serde(default)]
     pub protected_devices: Vec<String>,
+    /// Values (`"<device>/<key>"`) only a person with the code writes: an
+    /// agent, Moli or the dashboard without a code asks.
+    #[serde(default)]
+    pub protected_points: Vec<String>,
     #[serde(default)]
     pub quiet_hours: Option<QuietHoursConfig>,
     /// Devices with no known room need approval too.
@@ -149,6 +226,16 @@ pub struct GuardConfig {
     /// `[[guard.agents_may]] point = "alarme:maison/mode", values = ["home", "night"]`.
     #[serde(default)]
     pub agents_may: Vec<moli_runtime::guard::PointValues>,
+    /// A light switched on or off by voice, from a physical satellite, is
+    /// judged as the household's: quiet hours no longer hold it (protected
+    /// rooms and devices, `pin` and the code each time still do). Off by default.
+    #[serde(default)]
+    pub voice_lights: bool,
+    /// Cameras of protected rooms (or protected devices) whose image an
+    /// automation may attach to a message: `notify_images = ["frigate:garage"]`.
+    /// Written here only, by a person.
+    #[serde(default)]
+    pub notify_images: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,14 +269,41 @@ impl GuardConfig {
             }
             None => None,
         };
+        for camera in &self.notify_images {
+            let camera = camera.trim();
+            anyhow::ensure!(
+                camera
+                    .split_once(':')
+                    .is_some_and(|(i, d)| !i.is_empty() && !d.is_empty())
+                    && !camera.contains('/'),
+                "[guard] notify_images: {camera:?} is not a device id (\"<instance>:<id>\", a camera)"
+            );
+        }
+        for point in &self.protected_points {
+            anyhow::ensure!(
+                moli_core::PointId::from(point.trim()).split().is_some(),
+                "[guard] protected_points: {point:?} is not \"<device>/<key>\""
+            );
+        }
         Ok(GuardPolicy {
             protected_rooms: self.protected_rooms.clone(),
             protected_devices: self.protected_devices.clone(),
+            protected_points: self
+                .protected_points
+                .iter()
+                .map(|p| p.trim().to_owned())
+                .collect(),
             quiet_hours,
             protect_unassigned: self.protect_unassigned,
             dashboard: self.dashboard,
             code_each_time: self.code_each_time.clone(),
             agents_may: self.agents_may.clone(),
+            voice_lights: self.voice_lights,
+            notify_images: self
+                .notify_images
+                .iter()
+                .map(|c| c.trim().to_owned())
+                .collect(),
         })
     }
 }
@@ -219,6 +333,10 @@ pub struct Server {
     /// nobody coming through Cloudflare is recognized).
     #[serde(default)]
     pub access: Option<moli_api::AccessConfig>,
+    /// The ways in from outside the house: VPN subnets, reverse proxies
+    /// (docs/SECURITY-MODEL.md). Nothing declared: as before.
+    #[serde(default)]
+    pub remote: moli_api::RemoteConfig,
     /// The house's time zone (IANA): when automations fire, where energy
     /// days are cut, the assistant's clock, the quiet hours. Absent: the
     /// system's, named at start (in a container, usually UTC).
@@ -245,6 +363,10 @@ pub struct Server {
     /// left out of its configuration.
     #[serde(default)]
     pub mirror: bool,
+    /// Devices (ids) a mirror still commands, on purpose (one speaker to try
+    /// announcements on): `mirror_except = ["alexa:G0…"]`.
+    #[serde(default)]
+    pub mirror_except: Vec<String>,
 }
 
 fn default_language() -> String {
@@ -265,11 +387,13 @@ impl Default for Server {
             history_days: default_history_days(),
             history_hourly: Vec::new(),
             access: None,
+            remote: moli_api::RemoteConfig::default(),
             timezone: None,
             language: default_language(),
             demo: false,
             demo_seed: None,
             mirror: false,
+            mirror_except: Vec::new(),
         }
     }
 }
@@ -380,6 +504,43 @@ impl Config {
         Ok(config)
     }
 
+    /// What would open the house wider than it says (I6).
+    fn check_remote(&self) -> anyhow::Result<()> {
+        self.server.remote.check().map_err(|e| anyhow::anyhow!(e))?;
+        // The tunnel (cloudflared) and a declared proxy cannot both be on
+        // 127.0.0.1: Moli could not tell their requests apart.
+        if self.server.access.is_some()
+            && self
+                .server
+                .remote
+                .proxies
+                .iter()
+                .any(|p| p.to_canonical().is_loopback())
+        {
+            bail!(
+                "[server.access] (cloudflared) and a [server.remote] proxy are both on 127.0.0.1: put the proxy on another address of this machine or of the home network"
+            );
+        }
+        Ok(())
+    }
+
+    /// What is allowed but worth a second look: shown at start and by
+    /// `moli-os check-config`.
+    pub fn warnings(&self) -> Vec<String> {
+        // Moli never means to listen on the Internet itself (I9): a public
+        // address is signalled (an IPv6 global address is common behind the
+        // box's firewall); 0.0.0.0 is the machine's, behind its firewall.
+        let listen = self.server.listen.ip().to_canonical();
+        if listen.is_unspecified() || listen.is_loopback() || moli_api::Net::is_home_address(listen)
+        {
+            return Vec::new();
+        }
+        vec![format!(
+            "[server] listen = {}: a public address; Moli is meant to listen on this machine or the home network, behind the firewall (see [server.remote])",
+            self.server.listen
+        )]
+    }
+
     /// The configuration, its time zone resolved and given to every
     /// section that reads one (see `timezone`).
     fn parse(text: &str) -> anyhow::Result<Self> {
@@ -397,6 +558,9 @@ impl Config {
         }
         if let Some(assistant) = &mut config.assistant {
             assistant.timezone.clone_from(&zone);
+        }
+        if let Some(pantry) = &mut config.pantry {
+            pantry.timezone.clone_from(&zone);
         }
         if let Some(quiet) = &mut config.guard.quiet_hours {
             quiet.timezone = Some(zone);
@@ -426,6 +590,9 @@ impl Config {
 
     fn check(&self) -> anyhow::Result<()> {
         self.mcp.disabled_tools()?;
+        if let Some(remote) = &self.mcp.remote {
+            remote.options().check().map_err(anyhow::Error::msg)?;
+        }
         if !moli_i18n::languages().contains(&self.server.language.as_str()) {
             bail!(
                 "[server] language = {:?}: Moli speaks {}",
@@ -458,6 +625,9 @@ impl Config {
             );
         }
         let mut seen = std::collections::HashSet::new();
+        if self.drivers.iter().filter(|d| d.kind == "vehicles").count() > 1 {
+            bail!("one vehicles driver at most: its vehicles share one gateway and garage book");
+        }
         for driver in &self.drivers {
             if driver.id.is_empty() || driver.id.contains([':', '/']) {
                 bail!(
@@ -474,6 +644,7 @@ impl Config {
                 bail!("duplicate driver id {:?}", driver.id);
             }
         }
+        self.check_remote()?;
         if self.server.worker_threads == 0 {
             bail!("worker_threads must be ≥ 1");
         }
@@ -541,6 +712,22 @@ impl Config {
                 );
             }
         }
+        moli_heating::source::check(
+            &self.heating_sources,
+            &self.heating,
+            self.heating_house.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("[[heating_source]] {e}"))?;
+        for source in &self.heating_sources {
+            if guard.code_each_time_on(&source.switch) {
+                bail!(
+                    "[[heating_source]] {:?}: {} wants the code each time \
+                     ([[guard.code_each_time]]); the heating cannot switch it",
+                    source.id,
+                    source.switch
+                );
+            }
+        }
         // The heating writes its valves by itself, with no code typed.
         for room in &self.heating {
             for valve in &room.valves {
@@ -554,6 +741,34 @@ impl Config {
                 }
             }
         }
+        self.check_openings()
+    }
+
+    /// A contact is a reading: a writable one would let anyone who may
+    /// write it cut a room's heating, guard or not. A helper always is;
+    /// other drivers' points are checked by the heating once they run.
+    fn check_openings(&self) -> anyhow::Result<()> {
+        let helpers: Vec<&str> = self
+            .drivers
+            .iter()
+            .filter(|d| d.kind == "helpers")
+            .map(|d| d.id.as_str())
+            .collect();
+        for room in &self.heating {
+            for opening in &room.openings {
+                if helpers
+                    .iter()
+                    .any(|h| opening.split_once(':').is_some_and(|(i, _)| i == *h))
+                {
+                    bail!(
+                        "[[heating]] {:?}: opening {} is a helper, writable; \
+                         a contact must be a reading",
+                        room.id,
+                        opening
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -561,6 +776,91 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vehicles_have_one_gateway_and_book() {
+        let text = "[[driver]]\nid='cars'\nkind='vehicles'\n";
+        let one: Config = toml::from_str(text).unwrap();
+        one.check().unwrap();
+        let two: Config =
+            toml::from_str(&format!("{text}[[driver]]\nid='other'\nkind='vehicles'\n")).unwrap();
+        assert!(
+            two.check()
+                .unwrap_err()
+                .to_string()
+                .contains("one vehicles driver")
+        );
+    }
+
+    #[test]
+    fn an_admin_key_opens_nothing_unless_the_house_says_so() {
+        let config: Config = toml::from_str("[mcp]\n").unwrap();
+        assert!(!config.mcp.admin.openings);
+        let config: Config = toml::from_str("[mcp.admin]\nopenings = true\n").unwrap();
+        assert!(config.mcp.admin.openings);
+        assert!(toml::from_str::<Config>("[mcp.admin]\nopening = true\n").is_err());
+    }
+
+    #[test]
+    fn the_remote_connector_is_off_unless_declared_and_its_url_is_checked() {
+        let config: Config = toml::from_str(
+            "[mcp]
+",
+        )
+        .unwrap();
+        assert!(config.mcp.remote.is_none());
+        let config: Config = toml::from_str(
+            "[mcp.remote]
+url = \"https://maison.example/connector/mcp\"
+",
+        )
+        .unwrap();
+        config.check().unwrap();
+        let remote = config.mcp.remote.as_ref().unwrap().options();
+        assert_eq!(remote.max_days, 365);
+        assert!(!remote.cameras && !remote.history_sql);
+        for wrong in [
+            "url = \"http://maison.example/connector/mcp\"",
+            "url = \"https://maison.example/mcp\"",
+            "url = \"https://maison.example/connector/mcp\"
+max_days = 0",
+            "url = \"https://maison.example/connector/mcp\"
+redirect_hosts = [\"https://x\"]",
+        ] {
+            let config: Config = toml::from_str(&format!(
+                "[mcp.remote]
+{wrong}
+"
+            ))
+            .unwrap();
+            assert!(config.check().is_err(), "{wrong}");
+        }
+        assert!(
+            toml::from_str::<Config>(
+                "[mcp.remote]
+url = \"https://a/connector/mcp\"
+camera = true
+"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn notify_images_are_camera_ids() {
+        let config: Config =
+            toml::from_str("[guard]\nnotify_images = [\" frigate:garage \"]\n").unwrap();
+        assert_eq!(
+            config.guard.policy().unwrap().notify_images,
+            ["frigate:garage"]
+        );
+        for wrong in ["garage", "frigate:garage/image", ":garage"] {
+            let config: Config =
+                toml::from_str(&format!("[guard]\nnotify_images = [{wrong:?}]\n")).unwrap();
+            let error = config.guard.policy().unwrap_err().to_string();
+            assert!(error.contains("notify_images"), "{wrong}: {error}");
+        }
+    }
 
     #[test]
     fn mcp_tools_switched_off_must_exist() {
@@ -573,6 +873,23 @@ mod tests {
         let error = config.check().unwrap_err().to_string();
         assert!(error.contains("camera_snaphot"), "{error}");
         assert!(toml::from_str::<Config>("[mcp]\ndisabled = []\n").is_err());
+    }
+
+    #[test]
+    fn a_room_s_contact_is_never_a_helper() {
+        let config = |opening: &str| {
+            format!(
+                "[[driver]]\nid = \"aides\"\nkind = \"helpers\"\n\
+                 [[heating]]\nid = \"bureau\"\nname = \"Bureau\"\n\
+                 sensor = \"z2m:0x01/temperature\"\nvalves = [\"z2m:0x02/sp\"]\n\
+                 openings = [\"{opening}\"]\n"
+            )
+        };
+        let ok: Config = toml::from_str(&config("z2m:0x03/contact")).unwrap();
+        ok.check().unwrap();
+        let helper: Config = toml::from_str(&config("aides:fenetre/value")).unwrap();
+        let error = helper.check().unwrap_err().to_string();
+        assert!(error.contains("aides:fenetre/value"), "{error}");
     }
 
     #[test]
@@ -628,10 +945,106 @@ mod tests {
     }
 
     #[test]
+    fn heating_sources_are_checked_with_the_rooms() {
+        let room = |id: &str| {
+            format!(
+                "[[heating]]\nid = \"{id}\"\nname = \"{id}\"\n\
+                 sensor = \"z2m:0x0{}/temperature\"\nvalves = [\"z2m:0x1{}/sp\"]\n",
+                id.len(),
+                id.len()
+            )
+        };
+        let rooms = format!("{}{}", room("bureau"), room("salon"));
+        let source = |extra: &str| {
+            format!(
+                "{rooms}[[heating_source]]\nid = \"chaudiere\"\nname = \"Chaudière\"\n\
+                 switch = \"zwave:7/on\"\n{extra}"
+            )
+        };
+        let accepted = |text: &str| toml::from_str::<Config>(text).is_ok_and(|c| c.check().is_ok());
+        assert!(accepted(&source("")));
+        assert!(accepted(&source("rooms = [\"bureau\"]\nkeepalive = 0\n")));
+        let second = "[[heating_source]]\nid = \"pac\"\nname = \"PAC\"\nswitch = \"zwave:8/on\"\n";
+        for refused in [
+            source(&format!("rooms = [\"bureau\"]\n{second}rooms = [\"bureau\"]\n")),
+            source(&format!("{second}rooms = [\"salon\"]\n")),
+            source("rooms = [\"grenier\"]\n"),
+            source("min_rooms = 3\n"),
+            source("min_on = -1\n"),
+            source("delay = 7200\n"),
+            source("keepalive = 600\n"),
+            source("switch = \"chauffage:bureau/heat_demand\"\n").replace("switch = \"zwave:7/on\"\n", ""),
+            source("").replace("id = \"chaudiere\"", "id = \"salon\""),
+            format!(
+                "[[guard.code_each_time]]\npoint = \"zwave:7/on\"\nvalues = [\"true\"]\n{}",
+                source("")
+            ),
+            "[[heating_source]]\nid = \"chaudiere\"\nname = \"Chaudière\"\nswitch = \"zwave:7/on\"\n"
+                .to_owned(),
+        ] {
+            assert!(!accepted(&refused), "{refused}");
+        }
+        assert!(accepted(&format!(
+            "{}rooms = [\"bureau\"]\n{second}rooms = [\"salon\"]\n",
+            source("")
+        )));
+        // `maison` is the house's device once there is a [heating_house].
+        let maison = source("").replace("id = \"chaudiere\"", "id = \"maison\"");
+        assert!(accepted(&maison));
+        assert!(!accepted(&format!(
+            "{maison}[heating_house]\nprogrammes = [\"Normal\"]\n"
+        )));
+    }
+
+    #[test]
     fn example_config_is_valid() {
         let config: Config = toml::from_str(include_str!("../../../moli.example.toml")).unwrap();
         config.check().unwrap();
         assert_eq!(config.drivers[0].kind, "z2m");
+    }
+
+    #[test]
+    fn the_tunnel_and_a_proxy_cannot_share_127_0_0_1() {
+        let access = "[server.access]\nteam = \"maison\"\naud = \"abc\"\n";
+        let with = |proxy: &str| {
+            Config::parse(&format!(
+                "[server]\nremote = {{ proxies = [\"{proxy}\"] }}\n{access}"
+            ))
+            .and_then(|config| config.check())
+        };
+        assert!(with("127.0.0.1").is_err());
+        assert!(with("192.168.0.5").is_ok());
+    }
+
+    #[test]
+    fn a_public_listen_address_is_signalled_not_refused() {
+        let warnings = |listen: &str| {
+            Config::parse(&format!("[server]\nlisten = \"{listen}\""))
+                .unwrap()
+                .warnings()
+        };
+        assert_eq!(warnings("203.0.113.9:8790").len(), 1);
+        assert_eq!(warnings("[2001:db8::1]:8790").len(), 1);
+        for home in ["0.0.0.0:8790", "127.0.0.1:8790", "192.168.0.10:8790"] {
+            assert!(warnings(home).is_empty(), "{home}");
+        }
+    }
+
+    #[test]
+    fn a_remote_that_would_open_the_internet_is_refused() {
+        let with = |server: &str| -> anyhow::Result<()> {
+            let config: Config = toml::from_str(&format!("[server]\n{server}"))?;
+            config.check()
+        };
+        assert!(
+            with("[server.remote]\nvpn = [\"10.6.0.0/24\"]\nproxies = [\"127.0.0.1\"]").is_ok()
+        );
+        assert!(with("[server.remote]\nvpn = [\"0.0.0.0/0\"]").is_err());
+        assert!(with("[server.remote]\nproxies = [\"203.0.113.9\"]").is_err());
+        assert!(with("[server.remote]\nvpn = [\"172.31.0.0/11\"]").is_err());
+        assert!(with("[server.remote]\nvpn = [\"100.127.0.0/9\"]").is_err());
+        assert!(with("listen = \"203.0.113.9:8790\"").is_ok());
+        assert!(with("listen = \"192.168.0.10:8790\"").is_ok());
     }
 
     #[test]
@@ -649,15 +1062,62 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_pantry_section_switches_the_pantry_on() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(config.pantry.is_none(), "absent: no pantry");
+        let config: Config = toml::from_str("[pantry]\n").unwrap();
+        assert!(config.pantry.is_some());
+        assert!(
+            toml::from_str::<Config>("[pantry]\nx = 1\n").is_err(),
+            "an unknown pantry option is refused"
+        );
+    }
+
+    #[test]
+    fn the_house_lists_its_own_chains() {
+        let config: Config = toml::from_str(
+            "[pantry]
+             [[pantry.chains]]
+id = \"drive-centre\"
+name = \"Drive du centre\"
+kind = \"drive\"
+             site = \"https://www.exemple.fr\"
+             [[pantry.chains]]
+id = \"en-ligne\"
+name = \"En ligne\"
+kind = \"online\"
+",
+        )
+        .unwrap();
+        let chains = &config.pantry.unwrap().chains;
+        assert_eq!(chains.len(), 2);
+        assert_eq!(chains[0].id, "drive-centre");
+        assert_eq!(chains[1].kind, moli_pantry::ProviderKind::Online);
+        assert!(
+            toml::from_str::<Config>(
+                "[[pantry.chains]]
+id = \"x\"
+name = \"X\"
+kind = \"boat\"
+"
+            )
+            .is_err(),
+            "an unknown kind is refused"
+        );
+    }
+
+    #[test]
     fn every_section_inherits_the_house_zone() {
         let config = Config::parse(
             "[server]\ntimezone = \"Indian/Reunion\"\n\
              [assistant]\n\
              [energy]\n\
+             [pantry]\n\
              [guard.quiet_hours]\nfrom = \"21:00\"\nto = \"07:30\"",
         )
         .unwrap();
         assert_eq!(config.zone.source, crate::timezone::Source::Server);
+        assert_eq!(config.pantry.as_ref().unwrap().timezone, "Indian/Reunion");
         assert_eq!(config.automations.timezone, "Indian/Reunion");
         assert_eq!(config.energy.unwrap().timezone, "Indian/Reunion");
         assert_eq!(config.assistant.unwrap().timezone, "Indian/Reunion");

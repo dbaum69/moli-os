@@ -38,6 +38,18 @@ pub enum Event {
         point: PointId,
         ts: u64,
     },
+    /// An impulse that left (#430): a relay with no state of its own (a
+    /// gate, a garage door) was pulsed, its driver said so. Every one is an
+    /// event, as a button press is: automations wait for it (`when_state …
+    /// to: "cycle"`), the history keeps it. Never for an order held, refused,
+    /// late or failed. `origin`: who gave the order.
+    Pulsed {
+        point: PointId,
+        ts: u64,
+        origin: Origin,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+    },
     Availability {
         device: DeviceId,
         online: bool,
@@ -80,6 +92,78 @@ pub enum Event {
     Notice {
         notice: Notice,
     },
+    /// Something changed in the pantry (« Le Cellier »): the list, a product,
+    /// a price, a basket… The dashboards re-read it; who did what stays in
+    /// the pantry's own rows.
+    PantryChanged,
+    /// Shared appearance of the assistant's mascot.
+    MascotAppearance {
+        #[serde(flatten)]
+        appearance: MascotAppearance,
+    },
+    /// A live gesture on a screen. The id only identifies this event.
+    MascotAction {
+        id: String,
+        action: MascotAction,
+        ts: u64,
+    },
+    /// Ephemeral, quantised output-audio energy. Never persisted or replayed.
+    /// `clip` is unrelated to media URLs and confers no access to a recording.
+    VoiceVisual {
+        device: DeviceId,
+        clip: String,
+        phase: VoicePhase,
+        ts: u64,
+        offset_ms: u32,
+        step_ms: u32,
+        levels: Vec<u8>,
+        complete: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MascotOutfit {
+    #[default]
+    Classic,
+    Christmas,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MascotAccent {
+    #[default]
+    Amber,
+    Blue,
+    Mint,
+    Rose,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MascotAppearance {
+    pub outfit: MascotOutfit,
+    pub accent: MascotAccent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MascotAction {
+    Flip,
+    Wave,
+    Dance,
+}
+
+impl MascotAction {
+    pub const ALL: [Self; 3] = [Self::Flip, Self::Wave, Self::Dance];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicePhase {
+    Audio,
+    Playing,
+    Stopped,
 }
 
 /// A message shown in the dashboard.
@@ -187,6 +271,18 @@ pub enum Action {
         enabled: bool,
         read_only: bool,
     },
+    /// A person forgot a Matter node locally or removed one of this
+    /// controller's fabrics from the device. Never stores a PIN or key.
+    MatterAdmin {
+        node_id: String,
+        operation: MatterAdminOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fabric_index: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fabric_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vendor_id: Option<u16>,
+    },
     Command {
         point: PointId,
         value: Value,
@@ -232,6 +328,47 @@ pub enum Action {
         from: Option<Value>,
         to: Value,
     },
+    /// A remote connector (an assistant reaching the house from the
+    /// Internet): a grant given, used the first time, removed; the remote
+    /// access switched off or back on. Never a token.
+    Connector {
+        event: ConnectorEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
+        /// The assistant, as it registered (`Claude`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        /// `lire`, `piloter` or `configurer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterAdminOperation {
+    ForgotLocally,
+    RemovedFabric,
+}
+
+/// What happened to a remote connector's grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorEvent {
+    /// A person gave it, with the house's code.
+    Granted,
+    /// The assistant used it for the first time.
+    FirstUse,
+    /// A person removed it (or all of them).
+    Revoked,
+    /// A refresh token came back once used: the grant is removed.
+    Replayed,
+    /// Its person left the house: removed with them.
+    PersonGone,
+    /// The remote access was switched off: every grant suspended.
+    Suspended,
+    /// Switched back on by a person.
+    Resumed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -110,7 +110,7 @@ impl Assistant {
                 to: None,
                 title: Some(moli_i18n::tr!("assistant.import.title")),
                 message: summary(done, failed, left),
-                from: Some("Moli".into()),
+                from: Some(moli_i18n::assistant()),
                 ts: moli_core::now_ms(),
             });
         });
@@ -163,6 +163,7 @@ impl Assistant {
                 a,
                 Actor {
                     human: false,
+                    admin: false,
                     author: Author::Import,
                 },
             )

@@ -18,14 +18,21 @@ import * as Battery from "expo-battery";
 import * as Notifications from "expo-notifications";
 import Constants from "expo-constants";
 import { pairing, pairingRequest, pairingScript, report, resume, savePairing, startBackground, unpair } from "./src/moli";
-import { allowedSuffixes, currentHouse, forgetHouse, looksLikeMoliSession, PRESET, saveHouse } from "./src/house";
+import NetInfo from "@react-native-community/netinfo";
+import type { Local } from "./src/address";
+import { allowedSuffixes, currentHouse, forgetHouse, looksLikeMoliSession, PRESET, reachAt, savedLocal, saveHouse, saveLocal } from "./src/house";
 import { declineOffer, fingerprintReady, forgetPin, keepPin, offerDeclined, pinKept, unlockPin } from "./src/pinlock";
 import { t } from "./src/texts";
 import { Welcome } from "./src/Welcome";
 import { useWall, WALL_WATCH, wallAvailable, type WallState } from "./src/wall";
+import { bleAvailable, useBle, type BleEvent } from "./src/ble";
+import { MoliApp } from "./modules/moli-app";
 import { useUpdates } from "./src/update";
 import { googleSignIn, handoffAvailable, isGoogleSignIn } from "./src/handoff";
-import { MoliApp } from "./modules/moli-app";
+import { play } from "./src/variant";
+import { appVersion, startPlayUpdate, usePlayUpdate, type AppInfo } from "./src/play-update";
+import { MoliAlert } from "./modules/moli-alert";
+import { MoliWall } from "./modules/moli-wall";
 
 // The shell: Moli's own dashboard, at the house's address, chosen on the
 // first screen (src/house.ts) unless this build is made for one house.
@@ -95,13 +102,51 @@ async function pushToken(): Promise<string | null> {
 // Which house, then its dashboard. `undefined`: still reading the keychain.
 export default function App() {
   const [base, setBase] = useState<string | null | undefined>(undefined);
-  const [last, setLast] = useState<string | null>(null);
+  const [last, setLast] = useState<{ base: string | null; local: Local | null }>({ base: null, local: null });
+  // Where the house is reached now: its local address on its own Wi-Fi, `base`
+  // elsewhere (src/address.ts). `undefined`: not known yet.
+  const [at, setAt] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     currentHouse().then(setBase, () => setBase(PRESET));
   }, []);
 
-  const choose = useCallback(async (next: string) => {
+  // Looked at on opening, each time the app comes back, and when the network
+  // changes. Reaching home with the page open changes nothing until the next
+  // return: the page in use still works, and would lose what is being typed.
+  const atNow = useRef(at);
+  atNow.current = at;
+  useEffect(() => {
+    if (!base) {
+      setAt(undefined);
+      return;
+    }
+    let live = true;
+    let turn = 0;
+    const look = async (returning: boolean) => {
+      const mine = ++turn;
+      const next = await reachAt(base).catch(() => base);
+      if (!live || mine !== turn) return;
+      if (returning || atNow.current === undefined || atNow.current !== base) setAt(next);
+    };
+    look(true);
+    const app = AppState.addEventListener("change", (s) => {
+      if (s === "active") look(true);
+    });
+    let network: string | null = null;
+    const net = NetInfo.addEventListener((s) => {
+      const now = `${s.type} ${(s.details as { ssid?: string | null } | null)?.ssid ?? ""}`;
+      if (network !== null && now !== network && AppState.currentState === "active") look(false);
+      network = now;
+    });
+    return () => {
+      live = false;
+      app.remove();
+      net();
+    };
+  }, [base]);
+
+  const choose = useCallback(async (next: string, local: Local | null) => {
     // A pairing made with another house is that house's: let it go. One from
     // before the app could change house (no `base`) follows the first house
     // chosen; if it is not its house, Moli refuses the token (401) and the
@@ -109,14 +154,17 @@ export default function App() {
     const p = await pairing();
     if (p?.base && p.base !== next) await unpair();
     await saveHouse(next);
+    await saveLocal(local);
     setBase(next);
   }, []);
 
   const leave = useCallback(async () => {
-    setLast(base ?? null);
+    const local = await savedLocal();
+    setLast({ base: base ?? null, local });
     await unpair();
     // The code kept behind the fingerprint belongs to this house only.
     if (base) await forgetPin(base);
+    if (local) await forgetPin(local.base);
     await forgetHouse();
     // Even a build made for one house lets its owner type another.
     setBase(null);
@@ -124,13 +172,13 @@ export default function App() {
 
   return (
     <SafeAreaProvider>
-      {base === undefined ? (
+      {base === undefined || (base && !at) ? (
         <View style={styles.center} />
       ) : base === null ? (
-        <Welcome initial={last} onDone={choose} />
+        <Welcome initial={last.base} initialLocal={last.local} onDone={choose} />
       ) : (
-        <Guard key={base} onLeave={leave}>
-          <House base={base} onLeave={leave} />
+        <Guard key={at} onLeave={leave}>
+          <House base={at!} house={base} onLeave={leave} />
         </Guard>
       )}
     </SafeAreaProvider>
@@ -163,7 +211,9 @@ class Guard extends Component<{ children: ReactNode; onLeave: () => void }, { br
   }
 }
 
-function House({ base, onLeave }: { base: string; onLeave: () => void }) {
+/** `house`: the address it is known by (the pairing's); `base`: where it is
+ * reached now, the same or its local one. */
+function House({ base, house, onLeave }: { base: string; house: string; onLeave: () => void }) {
   const webRef = useRef<WebView>(null);
   const [failed, setFailed] = useState(false);
   // The address turned out not to be a Moli (checked once signed in).
@@ -200,6 +250,14 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
     );
   }, []);
   const wall = useWall(tellWall);
+  // The phone's Bluetooth relayed for Matter pairing (src/ble.ts): each step
+  // of the device told to the page as a `moli-native-ble` event.
+  const tellBle = useCallback((event: BleEvent) => {
+    webRef.current?.injectJavaScript(
+      `window.dispatchEvent(new CustomEvent('moli-native-ble', { detail: ${JSON.stringify(event)} })); true;`,
+    );
+  }, []);
+  const ble = useBle(tellBle);
   // The app's own updates, from the house (src/update.ts).
   const updates = useUpdates(base);
   // Known only to the bridge injected in the main frame: on Android every
@@ -211,16 +269,29 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
     () => MoliApp?.handoffKeys().verifier ?? `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`,
     [],
   );
+  // The app's version and Play's update, told to the page (bottom of the home page).
+  const tellApp = useCallback((info: AppInfo) => {
+    webRef.current?.injectJavaScript(
+      `if (window.MoliNative) { window.MoliNative.appVersion = ${JSON.stringify(info.version)}; window.MoliNative.appUpdate = ${JSON.stringify(info.update)}; } ` +
+        `window.dispatchEvent(new CustomEvent('moli-native-app', { detail: ${JSON.stringify(info)} })); true;`,
+    );
+  }, []);
+  const appInfo = usePlayUpdate(tellApp);
+  const appInfoNow = useRef(appInfo);
+  appInfoNow.current = appInfo;
   const bridge = useMemo(
     () =>
-      `window.MoliNative = { platform: ${JSON.stringify(Platform.OS)}, mic: true, ` +
+      `window.MoliNative = { platform: ${JSON.stringify(Platform.OS)}, mic: true, camera: true, ` +
       `fingerprint: ${lock.fingerprint}, pinSaved: ${lock.kept}, ` +
       `changeHouse: function () { window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'change-house' })); }, ` +
       `unlockPin: function () { window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'pin-unlock', k: ${JSON.stringify(nonce)} })); }, ` +
       `rememberPin: function (pin) { window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'pin-remember', pin: String(pin), k: ${JSON.stringify(nonce)} })); }, ` +
       `offerPin: function (pin) { window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'pin-offer', pin: String(pin), k: ${JSON.stringify(nonce)} })); }, ` +
       `forgetPin: function () { window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'pin-forget', k: ${JSON.stringify(nonce)} })); }, ` +
-      `wall: ${wallAvailable}, ` +
+      `wall: ${wallAvailable}, ble: ${bleAvailable}, ` +
+      `bleSend: function (type, extra) { window.ReactNativeWebView.postMessage(JSON.stringify(Object.assign({}, extra || {}, { type: 'ble-' + type, k: ${JSON.stringify(nonce)} }))); }, ` +
+      `appVersion: ${JSON.stringify(appVersion())}, appUpdate: null, ` +
+      `updateApp: function () { window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'app-update', k: ${JSON.stringify(nonce)} })); }, ` +
       `wallSend: function (type, extra) { window.ReactNativeWebView.postMessage(JSON.stringify(Object.assign({}, extra || {}, { type: 'wall-' + type, k: ${JSON.stringify(nonce)} }))); } }; true;`,
     [lock, nonce],
   );
@@ -248,6 +319,27 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
       sub.remove();
     };
   }, []);
+
+  // Alerts that open the app (modules/moli-alert): Android 14+ lets only
+  // calls and alarm clocks do it unless the person allows it. Asked once, on
+  // a paired phone whose notifications are on (never on the wall tablet).
+  useEffect(() => {
+    if (!MoliAlert || !base) return;
+    let live = true;
+    (async () => {
+      if (!MoliAlert.shouldAsk() || MoliWall?.state().enabled) return;
+      if (!(await pairing())) return;
+      const { status } = await Notifications.getPermissionsAsync();
+      if (!live || status !== "granted") return;
+      Alert.alert(t.alertTitle, t.alertText, [
+        { text: t.later, style: "cancel", onPress: () => MoliAlert?.decline() },
+        { text: t.alertAllow, onPress: () => MoliAlert?.openSettings() },
+      ]);
+    })().catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [base]);
 
   // Android back button → the dashboard's history.
   useEffect(() => {
@@ -348,6 +440,8 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
       return;
     }
     if (url.hostname !== new URL(base).hostname || url.pathname.startsWith("/cdn-cgi/")) return;
+    // A page (re)loaded: what Play said, again (the bridge starts without it).
+    tellApp(appInfoNow.current);
     if (!checked.current) {
       checked.current = true;
       webRef.current?.injectJavaScript(MOLI_CHECK);
@@ -374,6 +468,11 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
       alive.current = true;
       return;
     }
+    if (msg.type === "app-update") {
+      // Only the bridge of the main frame knows the nonce (see above).
+      if ((msg as { k?: unknown }).k === nonce) startPlayUpdate();
+      return;
+    }
     if (msg.type === "moli-check") {
       // A network hiccup (null) is not proof: only a plain « not Moli » is.
       const body = (msg as { body?: unknown }).body;
@@ -389,6 +488,17 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
         fromHouse = false;
       }
       if (fromHouse && (msg as { k?: unknown }).k === nonce) await wall.onMessage(msg as Parameters<typeof wall.onMessage>[0]);
+      return;
+    }
+    // Bluetooth for Matter pairing: only the house's own pages may use it.
+    if (msg.type?.startsWith("ble-")) {
+      let fromHouse = false;
+      try {
+        fromHouse = new URL(e.nativeEvent.url).host === new URL(base).host;
+      } catch {
+        fromHouse = false;
+      }
+      if (fromHouse && (msg as { k?: unknown }).k === nonce) await ble.onMessage(msg as Parameters<typeof ble.onMessage>[0]);
       return;
     }
     if (msg.type === "theme" && typeof (msg as { bg?: unknown }).bg === "string") {
@@ -445,14 +555,14 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
     }
     if (msg.type !== "paired") return;
     if (msg.status === 200 && msg.body?.id && msg.body.token) {
-      await savePairing({ id: msg.body.id, token: msg.body.token, home: (msg.body.home as never) ?? null, base });
+      await savePairing({ id: msg.body.id, token: msg.body.token, home: (msg.body.home as never) ?? null, base: house });
       await report("appairage");
       setAskLocation(true);
     } else {
       // Not signed in yet, or refused: try again on the next page.
       pairingAsked.current = false;
     }
-  }, [base, askLeave, wall.onMessage, nonce]);
+  }, [base, house, askLeave, wall.onMessage, ble.onMessage, nonce]);
 
   const startLocation = useCallback(async () => {
     setAskLocation(false);
@@ -501,6 +611,13 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
             source={{ uri: base }}
             style={styles.web}
             applicationNameForUserAgent="MoliNative"
+            // The page inspected over adb: in development, or on a wall tablet
+            // of a build that asked for it (MOLI_WEBVIEW_DEBUG=1, app.config.js).
+            // Never on a phone; off by default (a cable gets the session).
+            webviewDebuggingEnabled={
+              __DEV__ ||
+              (Constants.expoConfig?.extra?.webviewDebug === true && (MoliApp?.isOwner?.() ?? false))
+            }
             injectedJavaScriptBeforeContentLoaded={bridge}
             injectedJavaScript={THEME_WATCH + WALL_WATCH}
             allowsBackForwardNavigationGestures
@@ -544,7 +661,7 @@ function House({ base, onLeave }: { base: string; onLeave: () => void }) {
         {askLocation && (
           <View style={styles.sheet}>
             <Text style={styles.sheetTitle}>{t.locationTitle}</Text>
-            <Text style={styles.sheetText}>{t.locationText}</Text>
+            <Text style={styles.sheetText}>{play ? t.locationTextPlay : t.locationText}</Text>
             <View style={styles.row}>
               <Pressable style={styles.later} onPress={() => setAskLocation(false)}>
                 <Text style={styles.laterText}>{t.later}</Text>

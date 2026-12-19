@@ -76,7 +76,7 @@ Le hub l'appelle quand une surface demande une image : rien n'est récupéré po
 ```toml
 [[driver]]
 id = "enceinte"         # non vide, sans ':' ni '/', unique ; réservés : core, assistant, automations
-kind = "sonos"          # z2m, zwave, rfxcom2mqtt, hue, dirigera, tuya, reolink, sonos, philips, frigate, bambu, tapo, lifx, govee, shelly, igd, synology, proxmox, helpers, profile
+kind = "sonos"          # z2m, zwave, rfxcom2mqtt, hue, dirigera, tuya, reolink, sonos, philips, frigate, bambu, tapo, lifx, govee, wled, shelly, igd, synology, proxmox, helpers, calendar, profile
 # enabled = false       # désactive l'instance sans la supprimer
 
 [driver.options]        # s'applique au [[driver]] qui précède ; clés inconnues refusées
@@ -100,7 +100,8 @@ l'exige).
   Redémarrer moli-os ensuite (les pilotes lisent leurs secrets au démarrage).
 - Seuls `z2m`, `zwave` et `rfxcom2mqtt` (`password_env`) et, en option, `hue` (`app_key_env`) lisent un
   secret dans une variable d'environnement ; la config ne contient que le **nom** de la
-  variable.
+  variable. `z2m` lit aussi son mot de passe dans le coffre (`password`) quand `password_env` est
+  absent : rien de secret dans l'environnement (qu'un outil de déploiement peut afficher).
 - Aucune surface ne sert jamais un secret.
 
 ## Briques réseau partagées : `moli-net`
@@ -230,13 +231,20 @@ valves = ["matter:…-1/target_temperature"]   # la consigne de chaque vanne
 #   "force" : + force_offset tant que la pièce demande de la chaleur, − force_offset sinon
 # force_offset = 4.0 : l'écart du forçage (0,5 à 10 °C)
 # hysteresis = 0.3 : la pièce demande de la chaleur sous consigne − 0,3, plus au-dessus de
-#   consigne + 0,3 ; entre les deux, rien ne change (0 à 2 °C)
+#   consigne + 0,3 ; entre les deux, rien ne change (0,1 à 2 °C)
 # min = 5.0, max = 25.0 : les consignes que la pièce accepte
 # initial = 19.0 : la consigne et le programme avant qu'on les règle
 # max_boost = 3.0 : le boost le plus haut (°C, au demi-degré, de 0,5 à 10)
 # boost_default_minutes = 60 : la durée d'un boost quand seul `boost` est écrit
 # hold_default_minutes = 0 : en `auto`, combien de temps tient une consigne changée à la main
 #   (0 : jusqu'au créneau suivant)
+# openings = ["z2m:…/contact"] : les contacts de porte ou de fenêtre de la pièce (8 au plus)
+# opening_delay = 60 : secondes ouvert avant d'agir (0 à 3600)
+# auto_opening = false : une fenêtre ouverte vue à une chute de la sonde
+# auto_opening_drop = 3.0 : la chute, en °C par heure (1 à 20)
+# auto_opening_max = 30 : minutes au plus, puis la pièce reprend (5 à 120)
+# opening_action = "off" : les vannes à leur consigne la plus basse ; ou une consigne en °C
+#   (5 à 30, au demi-degré), jamais au-dessus de celle qu'elles auraient eue
 ```
 
 - **Points**, ceux d'une vanne Zigbee2MQTT, si bien que le tableau de bord en fait une carte de
@@ -301,8 +309,9 @@ valves = ["matter:…-1/target_temperature"]   # la consigne de chaque vanne
 - **La demande de chaleur** (`heat_demand`, quel que soit le mode de régulation) : la sonde sous
   la consigne de plus de `hysteresis`, la pièce demande ; au-dessus de plus de `hysteresis`, elle
   ne demande plus ; entre les deux, elle garde son état (le bruit de la sonde ne la fait pas
-  osciller). Jamais en `off` ni la sonde muette. De quoi piloter une chaudière ou un circulateur
-  depuis un automatisme, et la voir dans l'historique.
+  osciller). Jamais en `off`, la sonde muette, ni la pièce ouverte (voir plus bas). C'est elle qui
+  démarre la chaudière ou le circulateur (la source de chaleur, plus bas), et on la voit dans
+  l'historique.
 - **Écritures** : une vanne n'est écrite que si sa consigne change d'au moins un demi-degré, au
   plus toutes les 10 min (quand la consigne ou le mode de la pièce vient de changer : au plus
   toutes les 30 s, et le changement attend la vanne qui n'est pas encore là), jamais dans les 3 min
@@ -336,12 +345,124 @@ valves = ["matter:…-1/target_temperature"]   # la consigne de chaque vanne
   `valve_override_until` (RFC 3339). Changer la consigne, le mode ou le programme de la pièce
   met fin aux réglages à la main ; la correction n'apprend pas pendant ce temps. Un redémarrage
   de Moli les oublie : les vannes reçoivent de nouveau la consigne de la pièce.
+- **Une fenêtre ou une porte ouverte** (`crates/moli-heating/src/opening.rs`) : l'aération
+  ci-dessus, pour toute la pièce et sans geste. Avec `openings` (ou `auto_opening`), la pièce a
+  deux points de plus : `opening` (`none`, `contact`, `drop`, en lecture) et `opening_bypass`
+  (inscriptible : ignorer la détection, pour aérer en chauffant). Ouverte, la pièce ne demande
+  plus de chaleur (`heat_demand` faux), ses vannes reçoivent la consigne d'ouverture
+  (`opening_action`) et la correction n'apprend pas ; les réglages à la main en cours prennent
+  fin. **Une ouverture ne fait jamais monter une vanne** : elle reçoit la plus basse des deux,
+  celle qu'elle aurait eue (boost compris ; en `force`, consigne + boost − `force_offset`, la
+  pièce ne demandant plus) et celle de l'ouverture. Un boost ou un maintien en cours continue de
+  courir, son échéance inchangée, et reprend son effet à la fermeture. En `off` (le sien, ou
+  l'absence de la maison en hors-gel), rien à couper : `opening` reste `none` et les vannes ne
+  bougent pas, mais l'ouverture est suivie, si bien qu'au retour une fenêtre encore ouverte coupe
+  la pièce aussitôt. La raison est dite au journal.
+  - **Avec un contact** : ouvert depuis `opening_delay`, la pièce est ouverte ; refermé, elle
+    reprend aussitôt son mode et sa consigne. Un contact se lit : `contact` (vrai = fermé, la
+    convention de Moli et de Zigbee2MQTT) ou `doorcontact_state` (Tuya, vrai = ouvert). Un contact
+    hors ligne ou sans valeur compte pour fermé. Un point inscriptible n'est jamais un contact : un
+    agent qui l'écrirait couperait le chauffage d'une pièce sans passer par la garde. Le
+    thermostat l'écarte (dit une fois au journal), comme tout point qui n'est pas un contact.
+  - **Sans contact** (`auto_opening = true`, coupé par défaut) : la sonde de la pièce chute de
+    `auto_opening_drop` °C par heure ou plus. La pente se prend sur les relevés que le thermostat
+    lit déjà, chacun lissé par la médiane des trois derniers (un seul relevé bas ne fait rien),
+    sur 20 min au plus et 10 min au moins. Elle finit quand la température lissée remonte de
+    0,2 °C au-dessus de son plus bas, ou après `auto_opening_max` ; dans ce cas, aucune autre ne
+    commence avant autant de temps, si bien qu'une pièce qui refroidit sans fin chauffe au moins
+    la moitié du temps. Une sonde qui se tait n'est pas une chute : un silence de plus de 20 min
+    reprend la pente à zéro.
 - **Le programme de la vanne elle-même** (appli du fabricant) doit être coupé : sinon il réécrit la
   consigne à chaque créneau et les deux se contredisent. `moli-os check-config` refuse une pièce
   mal écrite (dont `correction = false` avec `regulation`, `force_offset` hors de 0,5 à 10 et
-  `hysteresis` hors de 0 à 2), une vanne qui est elle-même une pièce du chauffage (`chauffage:…`), et une vanne
-  dont la consigne demande le code à chaque fois (`[[guard.code_each_time]]`). L'unité d'une vanne
-  ne se voit qu'une fois son pilote lancé : c'est le thermostat qui la vérifie.
+  `hysteresis` hors de 0,1 à 2, et les réglages d'ouverture hors des bornes ci-dessus), une vanne
+  ou un contact qui est lui-même une pièce du chauffage (`chauffage:…`), une vanne
+  dont la consigne demande le code à chaque fois (`[[guard.code_each_time]]`), et un contact qui
+  est une aide de la maison (toujours inscriptible). L'unité d'une vanne, et ce qu'est un contact
+  d'un autre pilote, ne se voient qu'une fois son pilote lancé : c'est le thermostat qui les
+  vérifie.
+- **Temps de chauffe** : chaque pièce a aussi `heating_minutes_today`, les minutes de
+  `heat_demand` depuis minuit (heure de la maison).
+
+### La source de chaleur (`[[heating_source]]`, `crates/moli-heating/src/source.rs`)
+
+Avec des radiateurs à eau, les vannes ne font que laisser passer l'eau : il faut aussi que la
+chaudière (ou la pompe à chaleur, le circulateur) tourne. Une source de chaleur est le **relais**
+qui la commande (récepteur de thermostat, contact sec, prise) : Moli l'allume quand ses pièces
+demandent de la chaleur et l'éteint sinon. Chaque source publie `chauffage:<id>`.
+
+```toml
+[[heating_source]]
+id = "chaudiere"                # stable : chauffage:chaudiere
+name = "Chaudière"
+switch = "zwave:…/on"           # le relais : un point marche/arrêt inscriptible
+rooms = []                      # vide : toutes les pièces [[heating]]
+min_rooms = 1                   # pièces qui doivent demander pour démarrer
+delay = 0                       # secondes de demande avant de démarrer (0 à 3600)
+min_on = 5                      # minutes : anti court-cycle (0 à 120)
+min_off = 5                     # (0 à 120)
+keepalive = 15                  # minutes : l'état est renvoyé à ce rythme, même inchangé (0 : jamais ; 240 au plus)
+```
+
+- **La demande** vient du `heat_demand` des pièces, calculé sur leur sonde avec son hystérésis,
+  jamais de ce que disent les vannes (une vanne injoignable garde « ouverte », une vanne grippée
+  annonce « chauffe » sans rien ouvrir). Une pièce en `off`, à la sonde muette ou ouverte ne demande rien.
+  La demande suit ce que la pièce **joue** : sa cible boost compris (un boost qui la met sous sa
+  cible la fait demander), et le mode de la maison (une pièce mise hors-gel par l'absence ne
+  demande rien, une pièce qu'une personne a sortie de l'absence, si). Le thermostat lit son
+  propre état des pièces, sans repasser par le hub.
+- **Démarrer, arrêter** : au moins `min_rooms` pièces demandent depuis `delay` secondes, la source
+  démarre ; aucune (ou moins de `min_rooms`), elle s'arrête. Jamais moins de `min_on` minutes en
+  marche ni `min_off` minutes à l'arrêt : une demande qui revient trop tôt attend. Ces durées
+  comptent depuis que le relais a **basculé** : l'ordre qu'il a accepté, ou plus tard son rapport
+  de cet état (le hub renvoie l'ordre d'un interrupteur tant qu'il ne dit pas avoir obéi). Un
+  ordre qui revient en erreur sans être un refus net (pilote indisponible, occupé, en erreur, sans
+  réponse, issue inconnue) a pu être exécuté quand même, en retard ou renvoyé par le hub : le
+  relais est alors tenu pour basculé à cet instant, et rien ne le défait avant ses `min_on` /
+  `min_off`. Le doute est levé par un ordre accepté (les durées repartent de là) ou par le relais
+  qui rapporte cet état (elles partent de son rapport). Un redémarrage de Moli fait aussi repartir
+  les durées : on ne sait pas depuis quand le relais est dans son état.
+- **Points** (en lecture) : `on` (l'état que le relais a pris : son dernier ordre accepté, ou
+  celui qu'il rapporte après un ordre revenu en erreur), `demand` (assez de pièces demandent),
+  `demanding` (les noms des pièces qui demandent, séparés par des virgules), `runtime_today`
+  (minutes de marche depuis minuit, d'après `on`), `starts_today` (démarrages depuis
+  minuit). L'historique garde `on` et `demand` : combien de temps la chaudière a tourné, et pour qui.
+  Le relais est le **membre** de l'appareil de la source. Le tableau de bord la montre en lecture
+  seule sur la page Chauffage, et son relais n'y paraît plus comme une prise dans sa pièce.
+- **Les compteurs du jour** (`runtime_today`, `starts_today`, `heating_minutes_today`) repartent
+  de zéro à minuit, heure de la maison. Un redémarrage de Moli le même jour les reprend là où ils
+  étaient (la valeur gardée dans le cache d'état, si elle a été écrite aujourd'hui), à la minute
+  près. L'état du relais (`on`) est repris aussi, tel qu'il le rapporte s'il le fait : une
+  chaudière en marche avant le redémarrage ne compte pas un démarrage de plus.
+- **Les ordres** passent par le hub au nom de la maison (`system`), acteur « Chauffage · <nom> »
+  au journal, sous la garde comme ceux des vannes. En **mode miroir**, ils sont refusés et
+  journalisés comme tout ordre, et `on` ne bouge pas. Rien n'est décidé ni envoyé dans les 3 min
+  qui suivent un démarrage (comme pour les vannes) ; ensuite, l'état voulu est envoyé une fois,
+  puis à chaque changement.
+- **Le maintien** (`keepalive`) : beaucoup de récepteurs de chaudière (un Secure SRT322 en
+  Z-Wave, de nombreux contacts secs sans fil) se mettent en sécurité s'ils n'ont reçu aucun ordre
+  depuis un moment (une vingtaine de minutes pour le SRT322) : l'état est renvoyé toutes les
+  `keepalive` minutes, même inchangé. 15 par défaut ; 0 pour un relais qui n'en a pas besoin.
+  Seule exception : un ordre en doute que plus aucune demande ne veut n'est plus renvoyé par la
+  source, et rien n'est envoyé jusqu'à ce que `min_on` / `min_off` permette l'ordre contraire (le
+  récepteur qui se met en sécurité s'arrête, ce qui est l'état voulu). Le hub peut encore le
+  relancer de lui-même (toutes les 30 s, 5 envois au plus) : la chaudière peut alors démarrer
+  jusqu'à 2 min après l'erreur, et tourne ses `min_on`.
+- **Un relais refusé ou injoignable** est réessayé au rythme de `keepalive`, 15 min au plus,
+  avec l'état voulu du moment (une demande finie entre-temps n'est plus envoyée) ; tant qu'aucun
+  ordre n'est accepté (ou que le relais ne rapporte pas l'état d'un ordre en doute), `on`,
+  `runtime_today` et `starts_today` ne bougent pas. Le journal le dit une fois, puis une fois
+  encore quand le relais répond de nouveau.
+- **Plusieurs sources** (deux circuits, une chaudière et une pompe à chaleur) : chacune ses
+  pièces. `moli-os check-config` refuse une pièce dans deux sources (une source sans `rooms` les
+  prend toutes), une pièce inconnue dans `rooms` ou nommée deux fois, un `id` déjà pris par une
+  pièce ou par une autre source (et `maison` avec `[heating_house]`, l'appareil de la maison), un
+  relais piloté par deux sources, un `switch` qui n'est pas un
+  point d'un autre appareil (pas un `chauffage:…`) ou qui demande le code à chaque fois,
+  `min_rooms` hors de 1 au nombre de pièces de la source, des durées négatives ou au-delà des
+  bornes ci-dessus, et une source sans aucune pièce `[[heating]]`. Que le relais soit bien
+  inscriptible ne se voit qu'une fois son pilote lancé : sinon, ses ordres sont refusés et le
+  journal le dit.
 
 ### Les programmes de la maison (`[heating_house]`, `crates/moli-heating/src/house.rs`)
 
@@ -437,6 +558,64 @@ programmes = ["Normal", "Télétravail", "Vacances"]   # le premier est celui pa
   pas un point d'un autre appareil ou qui est une aide, un `away_mode` qui n'est ni `off` ni un
   programme, et une pièce d'id `maison` (l'appareil de la maison).
 
+### Les modes et la semaine de la maison (`crates/moli-heating/src/modes.rs`)
+
+Au-dessus des programmes, la maison nomme ses températures et sa semaine : **Confort 19°, Eco
+17°, Absent 16°, Off 0°**, des types de journées (**Travail**, **Repos**) posés sur les jours.
+Tout vit sur `chauffage:maison`, en trois points texte JSON (réglables, sémantique `config`,
+gardés d'un démarrage à l'autre) :
+
+- **`modes`** : `[{"name": "Confort", "temp": 19}, …]` — 1 à 8 modes, des noms uniques (comptés
+  comme les programmes : minuscules, sans accents), des températures de 0 à 30 °C sur le
+  demi-degré. **0 °C est `off`** (voir plus bas).
+- **`day_types`** : `[{"name": "Travail", "slots": [{"time": "08:00", "mode": "Eco"}, …]}, …]` —
+  1 à 8 types, chacun de 1 à 6 créneaux (comme les semaines des pièces), le premier à 00:00, les
+  heures croissantes, chaque mode existant.
+- **`week`** : `{"monday": "Travail", …, "sunday": "Repos"}` — les sept jours, chacun vers un
+  type de journée, **retenu par son nom**.
+
+Les trois ensemble se lisent séparément : un écrit est **validé contre les deux autres**, donc
+renommer ou retirer un mode dont un créneau se sert est refusé (et dit), retirer ou renommer un
+type de journée que la semaine joue est **refusé** (la semaine nomme ses types : un remplacement
+par d'autres noms ne détourne pas des jours), et le mode actif dont le nom disparaît **finit**
+(dit au journal). Chaque pièce peut s'écrire seule (les modes d'abord), la semaine ne se
+complète qu'aux sept jours. Quand le trio est complet, il écrit les semaines du programme
+**« Calendrier »** (`weekly_schedule_calendrier_<jour>` de chaque pièce) : les créneaux dépliés,
+chaque température **bornée à la pièce** (min … max) — un mode à 0 °C y donne le minimum de la
+pièce, un mode à 30 °C son maximum. Ce programme est ajouté aux programmes de la maison s'il n'en
+porte déjà un dont la clé soit `calendrier` ; les semaines écrites à la main sur les programmes
+de la maison **ne sont jamais écrasées**. Le calendrier **compte dans la limite des programmes**
+(1 à 8) : une maison déjà pleine n'a pas de place pour lui — ses écritures sont refusées, en
+disant pourquoi. Une maison qui porte déjà un programme dont la clé est `calendrier` (même écrit
+autrement, « calendrier » en minuscules) l'a déjà donné au calendrier. Pour jouer le calendrier,
+choisissons le programme « Calendrier » (ou un mode, ci-dessous).
+
+- **`mode`** (réglable) : `programme` (le calendrier joue) ou le nom d'un mode, appliqué
+  aussitôt à toute la maison. **`mode_minutes`** (réglable, 0 à 720) : la durée du mode, 0
+  jusqu'au début du lendemain heure de la maison (les changements d'heure compris) ;
+  **`mode_until`** (lecture) : sa fin en RFC 3339, vide sans mode ; **`mode_cut`** (lecture) :
+  les pièces qu'un mode à 0 °C a coupées. Un mode : chaque pièce en `auto` prend sa température
+  en consigne **maintenue** jusqu'à la fin (comme un boost écrit), les boosts en cours
+  finissent ; une pièce éteinte **à la main** (hors `mode_cut`) est laissée telle quelle — une
+  pièce coupée par la maison ou par un mode (`mode_cut`) remonte à la température du mode, et une
+  pièce éteinte à la main **pendant** un mode sort de sa mémoire : sa fin ne la relève pas. Un
+  mode qui en remplace un autre **garde la liste** : ses pièces à elles restent à sa fin. Un
+  mode à
+  0 °C met en `off` les pièces allumées, leurs vannes à leur plus bas — pas un « 0 °C strict » :
+  le moteur n'écrit jamais sous le minimum d'une pièce — et retient **les pièces qu'il a
+  coupées seules** (`mode_cut`) : à la fin, seules elles reviennent en `auto` (au journal). La
+  garde hors-gel de la maison cède au mode. À la fin (durée écoulée, minuit, `programme`
+  redemandé, ou un choix de la maison écrit par-dessus — `programme`, `today_as`,
+  `system_mode`), le calendrier rejoue, les maintiens tombent. **L'ordre d'une personne sur
+  `mode` lève une absence en cours**, comme sur `programme` ; pendant une absence, **seul un
+  ordre d'une personne** applique un mode (un mode chaufferait une maison vide).
+- **Changer la température d'un mode en cours** le garde (nom et fin), et les pièces et les
+  semaines du programme « Calendrier » prennent la nouvelle.
+- **Au redémarrage**, chaque pièce se relit séparément : une pièce illisible est laissée telle
+  quelle (dit au journal), les autres tiennent. Un `mode_until` déjà passé fait tomber le mode
+  et le calendrier reprend — et les pièces que le mode avait coupées reviennent en `auto`, dès
+  le démarrage.
+
 ## `z2m` : Zigbee via Zigbee2MQTT (`crates/moli-z2m`)
 
 - **Couvre** : tous les appareils Zigbee que Zigbee2MQTT sait décrire (~4 000), sans code par marque.
@@ -452,17 +631,20 @@ host = "127.0.0.1"          # défaut
 port = 1883                 # défaut
 base_topic = "zigbee2mqtt"  # défaut
 # username = "moli-os"
-# password_env = "MOLI_Z2M_PASSWORD"   # NOM de la variable, jamais le mot de passe
+# password_env = "MOLI_Z2M_PASSWORD"   # NOM de la variable, jamais le mot de passe ;
+#                                      # sans elle : le coffre (secrets set <instance> password)
 # client_id = "…"                      # défaut : moli-os-<instance>
 # impulse_points = ["z2m:0x…/state_l1"]  # relais câblés en déclencheur (portail, garage)
 ```
 
-- **Secrets** : mot de passe MQTT éventuel dans la variable d'environnement nommée par `password_env`.
+- **Secrets** : mot de passe MQTT éventuel dans la variable d'environnement nommée par `password_env`,
+  sinon dans le coffre : `printf %s "$V" | moli-os secrets set <instance> password`.
 - **Points** : construits depuis les `exposes` du message retenu `bridge/devices` (`src/catalog.rs`). Clé = propriété Z2M ; les composites sont aplatis (`color.x`). Écriture si le bit `set` de Z2M est présent, **sauf** membres d'un composite (Z2M refuse un membre seul). Une exposition de catégorie `config` a la sémantique `config`. Les énumérations numériques sont exposées en texte et reconverties en nombre à l'envoi. **Lumières** : la luminosité Zigbee (0–254, `value_max`) est exposée en % (0–100, unité `%`), comme les autres pilotes ; conversion arrondie à la lecture et à l'envoi, une ampoule allumée n'est jamais affichée à 0 %. La température de blanc reste en mired ; une ampoule en mode couleur (`color_mode` autre que `color_temp`) la publie vide (`null`), comme Hue, pour que les pages montrent la couleur. **Couleur** : un composite `color {x, y}` réglable donne en plus un point `color` réglable (texte « #rrggbb », sens `color`, comme Hue), envoyé en CIE xy (`moli_core::color`) et relu depuis `color.x` / `color.y` ; les membres restent en lecture seule pour l'historique. Le tableau de bord et les luminaires proposent alors couleurs et blancs. **Flamme** (`src/flame.rs`) : la plupart des lampes Zigbee n'ont pas d'animation à elles (l'`effect` Zigbee est un clignotement pour repérer la lampe). Une lampe qui prend une couleur et se règle en luminosité gagne donc deux valeurs dans son point `effect` (créé si elle n'en a pas, et rendu lisible) : `flame` et `no_effect`. `flame` est jouée par le pilote : toutes les 1,3 à 2,3 s, un fondu lent (`transition` de 1 à 2 s) vers un ambre un peu différent et un niveau entre 0,82 et 1,22 fois la luminosité choisie, avec un léger creux une fois sur dix. Volontairement doux, et un seul ordre à la fois par lampe (envoi sans file : un fondu qui ne passe pas est sauté) pour laisser le réseau Zigbee libre. Pendant la flamme, les retours de niveau et de couleur de la lampe ne sont pas publiés : la luminosité enregistrée reste celle que la personne a choisie, et l'historique ne se remplit pas. Le curseur de luminosité règle le niveau autour duquel la flamme bouge. Une couleur, un blanc, un autre effet ou l'extinction (par Moli ou au bouton de la lampe) arrêtent la flamme ; `no_effect` l'arrête et remet la luminosité choisie (la lampe reste ambre). Après un redémarrage, une lampe enregistrée en `flame` et encore allumée la reprend. La ronde des couleurs de la lampe elle-même (`colorloop`, Zigbee) tourne jusqu'à `stop_colorloop` et la lampe ne dit jamais qu'elle la joue : sur ces lampes, le pilote la tient en mémoire dans `effect` et traduit `no_effect` en `stop_colorloop`, pour qu'une ambiance ou une scène l'arrête avant de poser autre chose. **Migration** : au déploiement, l'historique `brightness` des ampoules Z2M passe de 0–254 à 0–100 (les anciennes valeurs restent sur 254 dans les graphiques) ; une automatisation écrite avec un seuil brut (`> 200`) est à reprendre. **Volets** (`cover`) : `position` a le sens `position` (0–100 %, 100 = ouvert), posé par le pilote pour un expose `cover` et jamais déduit du nom ; `state` (`OPEN` / `CLOSE` / `STOP`) est un ordre, de sens `other`, jamais un interrupteur ; `moving` (`UP` / `STOP` / `DOWN`) est lu tel quel. **Migration** : au déploiement, `state` d'un volet cesse d'être un interrupteur (`on_off` → `other`) et `position` passe de `other` à `position` ; l'historique et les automatisations qui lisaient `state` comme un interrupteur sont à reprendre. **Contacts** : `contact` est repris tel que Z2M le publie (`true` = fermée), alors que Z2M le déclare avec `value_on: false`. **Relais à impulsion** (`impulse_points`) : un relais qui pilote un contact sec (portail, porte de garage, ZG-2002-RF en mode `inching`) ressemble à un interrupteur dont l'état retombe à éteint ; Z2M ne dit pas à quoi il est câblé, et le retour à `OFF` est aussi celui d'une minuterie, donc rien n'est déduit : le propriétaire liste les identifiants de points (`z2m:<IEEE>/state_l1`). Un point listé (interrupteur réglable seulement) devient une énumération à une seule valeur, `cycle`, de sens `control` (un agent demande toujours l'accord d'une personne), en écriture seule : l'ordre part en `state_lN: "ON"`, l'état renvoyé n'est jamais publié ni relu. Un identifiant inconnu ou non éligible est signalé dans les journaux. Dans les pièces, un appareil à un seul relais est une tuile comme les autres (son nom, « Impulsion », une porte de garage ou un portail selon son nom) : un toucher envoie l'impulsion. Avec plusieurs relais, le tableau de bord montre un bouton « Impulsion » par relais (« Relais 1 », « Relais 2 ») ; la fonction de chaque relais se dit par le nom de l'appareil. **Migration** : un relais déclaré cesse d'être un interrupteur (`on_off` → `control`) ; une règle, un favori ou un historique qui lisait son état est à reprendre. **Boutons et télécommandes** : `action` (`single`, `double`, `hold`…) est un appui, pas un état : chaque appui est transmis, même deux fois le même de suite (`pulse_state`, comme Hue et Dirigera), donc un automatisme se déclenche à chaque fois. Un message retenu, rejoué par le broker quand Moli se connecte, n'est pas un appui ; un `action` vide (Z2M l'efface juste après) non plus, et le dernier appui reste affiché (#198). Un bouton en mode `event` (`operation_mode`) n'envoie que `single`, `double`, `hold`… : certains boutons Tuya y ajoutent, environ 250 ms après un appui, l'action du mode `command` (`double` puis `on`, `hold` puis `off`) ; Moli écarte alors `on`, `off`, `brightness_*` et `color_temperature_*`, sans appui ni affichage (#214). Mode inconnu ou `command` : rien n'est écarté. `action` a le sens `press` (#211). **Plantes** : `soil_moisture` a le sens `soil_moisture` (humidité de la terre, %) ; le `dry` d'un capteur de sol Tuya (COOLO CS-201Z…) prend le sens `soil_dry` (la plante a soif), seulement à côté d'une humidité du sol : un `dry` seul garde le sens `other`. Ce n'est jamais une alerte de sécurité. Le tableau de bord montre une pastille « plante » dans la pièce, et la température et l'humidité du pot ne comptent pas dans celles de la pièce ; l'assistant ne les lit pas non plus comme celles de la pièce. **Migration** : `soil_moisture` et `dry` passent de `other` à leur sens ; une automatisation qui lisait `dry` garde la même clé. **Météo** (station Shelly WS90, capteur de vent générique) : un point en lecture seule reçoit son sens météo d'après le nom que Z2M lui donne et son unité, jamais d'après le nom seul : `wind_speed` → `wind_speed`, `gust_speed` → `wind_gust` (en m/s chez Z2M : convertis en km/h, × 3,6, bornes comprises), `wind_direction` en ° → `wind_direction`, `rain_rate` en mm/h → `rain_rate`, `uv_index` sans unité → `uv_index`. Une autre unité, ou un point réglable (la vitesse d'un ventilateur), garde son sens d'avant. Le `precipitation` de la WS90 est un compteur sans fin : ce n'est pas `rain_today`. **Migration** : le vent d'une station Z2M passe de m/s à km/h ; son historique et un seuil d'automatisme en m/s sont à reprendre.
 - **Identité** : adresse IEEE. Le `friendly_name` ne sert qu'au routage des sujets.
 - **Découverte** : chaque nouveau `bridge/devices` recharge le catalogue (appareils disparus retirés ; coordinateur et appareils désactivés exclus). Disponibilité via `<nom>/availability` (`{"state":"online"}` ou `online`).
+- **Groupes** (`src/groups.rs`, #396) : chaque groupe de `bridge/groups` dont tous les membres sont connus devient un appareil `z2m:group-<id>`, avec ses membres (la garde voit leurs pièces) et les points de lumière que tous ses membres ont en écriture (`state`, `brightness`, `color_temp`, `color`), encodés comme ceux de son premier membre, leurs plages réduites à ce que tous acceptent (un blanc trop chaud ou trop froid pour un membre n'est pas proposé). Un ordre part en un seul message sur `<nom du groupe>/set`, que le réseau porte à tous les membres à la fois ; l'état publié par Z2M pour le groupe est relu. Tant qu'un membre joue la flamme, l'ordre part membre par membre, comme chacun le prendrait (la flamme arrêtée, ou son niveau déplacé) : sinon le fondu suivant le déferait. Garde : un groupe dont un membre n'a pas de pièce est retenu comme ce membre avec `protect_unassigned`, et n'est à aucun invité ; un `[[guard.code_each_time]]` posé sur le point d'un membre vaut pour le même point du groupe. Piège : une ampoule retirée du groupe pendant qu'elle était hors ligne garde le numéro du groupe en mémoire et peut encore répondre à ses ordres ; la réappairer ou la retirer à nouveau, en ligne. Le topic est le nom lu dans `bridge/groups`, jamais un texte de la configuration : un groupe dont le nom contient `/`, `+` ou `#`, un groupe vide ou avec un membre inconnu de Moli est écarté (signalé dans les journaux). Les groupes sont reconstruits à chaque `bridge/groups` et à chaque `bridge/devices`, dans n'importe quel ordre. Usage : la clé `group` d'un luminaire (`[[fixture]]`, `moli-lights`).
 - **Pièges** : Z2M ne rejoue pas les états aux nouveaux abonnés. Les appareils sur secteur (routeurs) sont donc interrogés une fois par exécution via `/get`, un toutes les 500 ms pour ne pas saturer le réseau ; les appareils endormis restent couverts par le cache d'état du hub. Taille de paquet portée à 4 Mio (`bridge/devices` grossit avec le réseau). Les propres `/set` et `/get` de Moli reviennent par `#` : ignorés. Une commande reçue avant que le broker ait accepté la connexion (`ConnAck`) est **refusée** (`broker injoignable`) au lieu d'être acquittée puis perdue ; toute erreur de connexion termine l'exécution (le superviseur vide la file et reconnecte).
-- **Tests** : `src/catalog.rs` sur des fixtures réelles `integrations/z2m/fixtures/bridge_devices.json` (12 appareils) et `state.json` : typage, décodage, encodage des commandes, composites, lectures à la demande.
+- **Tests** : `src/catalog.rs` sur des fixtures réelles `integrations/z2m/fixtures/bridge_devices.json` (12 appareils) et `state.json` : typage, décodage, encodage des commandes, composites, lectures à la demande ; `src/groups.rs` sur `bridge_devices_lights.json` et `bridge_groups.json` (adresses inventées) : groupe utilisable, groupe vide, membre inconnu, nom avec `/`, `+` ou `#`, encodage et état, blancs communs à tous les membres ; `src/lib.rs` : un groupe devient un appareil que `bridge/groups` arrive avant ou après `bridge/devices`, et un ordre au groupe part membre par membre tant qu'un membre joue la flamme.
 
 ## `zwave` : Z-Wave via zwave-js-ui (`crates/moli-zwave`)
 
@@ -1052,6 +1234,23 @@ host = "192.168.1.x"
 
 ## `sonos` : enceintes Sonos (`crates/moli-sonos`)
 
+- **Home cinéma** : une barre qui expose le service UPnP `HTControl` garde sa carte unique,
+  avec ses satellites associés. Les réglages disponibles sont sondés sans écriture en arrière-plan :
+  `surround_enabled`, `surround_tv` et `surround_music` (-15 à +15),
+  `surround_music_mode` (`ambient` / `full`), `night_mode`, `speech_enhancement`,
+  `bass` et `treble` (-10 à +10), `loudness`. Les commandes passent par la garde et le journal.
+  `audio_format`, `surround_left`, `surround_right`, `trueplay_available` et `trueplay_enabled`
+  sont en lecture seule. Les satellites indiquent une **association**, pas une preuve de
+  présence réseau. Un échec de lecture donne une valeur inconnue, jamais un faux arrêt.
+  Ces réglages sont relus toutes les 15 s, indépendamment de la lecture courante et des commandes ;
+  une lecture commencée avant une écriture ne peut pas écraser celle-ci.
+  Une lecture initiale échouée est retentée aux cycles suivants ; le lecteur reste disponible
+  pendant cette découverte. Une valeur inconnue apparaît explicitement dans les commandes.
+  La carte distingue télévision, musique et égaliseur. `full` ne concerne ni la télévision
+  ni la musique Dolby Atmos ; aucun réglage ne prétend recopier les dialogues TV à l'arrière.
+  Le calibrage Trueplay reste dans l'application Sonos. `night_mode` réduit la dynamique du son,
+  alors que `quiet` coupe uniquement les annonces de Moli.
+
 - **Couvre** : un lecteur Sonos par instance.
 - **Protocole** : UPnP/SOAP en HTTP local, port **1400** (`AVTransport`, `RenderingControl`). Description lue sur `/xml/device_description.xml`. Interrogation toutes les 2 s (4 appels SOAP).
 - **Configuration** : `host` seul (pas de découverte SSDP).
@@ -1067,7 +1266,8 @@ host = "192.168.1.x"
 - **Secrets** : aucun.
 - **Points** : `playing` (lecture/pause), `volume` (0-100 %), `mute` **écrivables** ; `state`, `title`, `artist` en lecture (métadonnées DIDL échappées).
 - **Identité** : UDN UPnP. Nom et pièce natifs = `roomName` Sonos.
-- **Annonces vocales** (`[driver.options.announce]` : `media_base`, `tts`, `voice`, `volume`) :
+- **Annonces vocales** (`[driver.options.announce]` : `media_base`, `tts`, `voice`, `volume`,
+  `quiet_hours`, `quiet_when`) :
   un point `announce` (texte, écriture seule), et `announce_volume` (0-100 %, **écrivable**) :
   le niveau auquel une annonce est dite. Il part du `volume` de la configuration, puis garde la
   dernière valeur écrite, redémarrage compris ; l'écrire passe par la garde comme le reste. Le
@@ -1084,10 +1284,22 @@ host = "192.168.1.x"
   l'annonce pendant que l'enceinte les dit (dès que le clip est `ACTIVE`), vide une fois dits :
   un [satellite vocal](satellite-vocal.md) qui répond par l'enceinte (`speaker`) attend la fin
   avant de se remettre à écouter.
+  **Heures calmes** (`quiet_hours = true`) : pendant les `[guard.quiet_hours]` de la maison (et
+  de la pièce de l'enceinte quand elles en visent), rien n'est dit, quelle que soit l'origine :
+  un automatisme aussi, que la garde laisse pourtant passer. Comme avec `quiet`, l'annonce est
+  écartée (journalisée), pas gardée pour le matin.
+  **Silence piloté par un point** (`quiet_when = "<instance>:<appareil>/<clé>"`) : tant que ce
+  point de la maison vaut `true` (une aide « Ne pas déranger » qu'un automatisme allume selon
+  l'heure et le genre du jour, par exemple), rien n'est dit non plus, quelle que soit
+  l'origine. Un point faux, inconnu ou pas encore là ne fait pas taire. Un point mal écrit est
+  refusé avec les options (`moli-os check-config`) ; un point bien écrit mais que la maison n'a
+  toujours pas 2 minutes après le démarrage est dit une fois dans le journal (il ne fait taire
+  rien).
   Tout ce qui n'est pas propre au Sonos (le texte vérifié, la file de 3 au plus, l'abandon
-  après 30 s d'attente, `quiet`, `announce_volume`, `speaking`, la synthèse et la publication du son) est
-  dans `crates/moli-announce`, pour toute enceinte qui parle ; le Sonos n'y ajoute que le clip
-  (`moli_announce::Speaker`), comme [`airplay`](#airplay--annonces-sur-un-récepteur-airplay-1-cratesmoli-airplay) le RAOP.
+  après 30 s d'attente, `quiet`, les heures calmes, `announce_volume`, `speaking`, la synthèse et la publication du son) est
+  dans `crates/moli-announce` (avec `quiet_when`), pour toute enceinte qui parle ; le Sonos n'y ajoute que le clip
+  (`moli_announce::Speaker`), comme [`airplay`](#airplay--annonces-sur-un-récepteur-airplay-1-cratesmoli-airplay) le RAOP
+  et [`cast`](#cast--annonces-sur-une-enceinte-google-cast-cratesmoli-cast) Google Cast.
 - **Pièges** : description injoignable au démarrage = échec du pilote, relancé par le superviseur. Pas de gestion des groupes Sonos.
 - **Tests** : lecture du SOAP et du DIDL doublement échappé.
 
@@ -1108,7 +1320,9 @@ host = "192.168.1.x"
   d'horloge répondues. Le son de Piper est rééchantillonné à 44,1 kHz (`moli-audio`).
 - **Configuration** : `host`, et `port` (5000 ; le recopier de l'enregistrement SRV
   `_raop._tcp` quand il diffère), `tts` (`127.0.0.1:10200`), `voice`, `volume` (le niveau de
-  départ des annonces, 40).
+  départ des annonces, 40), `quiet_hours` (`false` ; `true` : rien n'est dit pendant les
+  heures calmes de la maison), `quiet_when` (un point de la maison : rien n'est dit tant qu'il
+  vaut `true`).
 
 ```toml
 [[driver]]
@@ -1145,6 +1359,65 @@ host = "192.168.1.x"
   un vrai `Hub`, le volume lu au démarrage puis écrit, une rafale de volumes, et le refus au
   démarrage, par le TXT ou par la session.
 
+## `cast` : annonces sur une enceinte Google Cast (`crates/moli-cast`)
+
+- **Couvre** : une enceinte Google Cast par instance (Google Home, Nest Mini, Nest Audio), pour
+  des **annonces** seulement (pas de musique, pas de groupe d'enceintes).
+- **Protocole** : Google Cast v2, dans `moli-net::cast` (le même cadre que `androidtv`) : TLS
+  sur **8009**, des trames de 4 octets de longueur puis une enveloppe protobuf autour de JSON.
+  ⚠️ L'enceinte **régénère son certificat TLS** (au plus tard chaque jour, à chaque
+  redémarrage) : l'épingler casse les annonces le lendemain. Ce qui est épinglé au premier
+  contact, c'est son **identité** (secret `cast_identity`) : le certificat qu'elle présente par
+  DeviceAuth (`urn:x-cast:com.google.cast.tp.deviceauth`). À chaque connexion, Moli lui envoie
+  un nonce de 32 octets ; elle signe (RSA PKCS#1, SHA-256) ce nonce suivi du certificat TLS de
+  la connexion avec la clé de cette identité. Un autre nonce, un autre algorithme, une autre
+  identité ou un autre certificat TLS : refusé. L'identité épinglée n'est **jamais remplacée en
+  silence** : une autre est refusée, même au premier contact (le démarrage et une annonce qui
+  épinglent en même temps gardent la première). **Sans coffre** (pas de clé maître), le pilote
+  attend (« impossible d'épingler l'identité ») au lieu de la réapprendre à chaque démarrage,
+  comme Hue et Dirigera. Le mécanisme vient du travail de supermomo31
+  sur Cast (#129). Au démarrage, le journal dit l'identité et les validités des deux
+  certificats (`cast speaker authenticated`). Une annonce, comme
+  `tts.speak` de Home Assistant : le volume de l'enceinte est lu (`GET_STATUS`), celui de
+  l'annonce réglé (`SET_VOLUME`), le *Default Media Receiver* de Google lancé (`LAUNCH`
+  `CC1AD845`), le son chargé (`LOAD`, `audio/wav`) depuis l'adresse où Moli le publie, suivi
+  jusqu'à `IDLE` / `FINISHED`, puis l'appli arrêtée (`STOP`) et le volume d'avant remis,
+  même quand le son a échoué. Une enceinte qui ne dit pas son volume garde le sien : l'annonce
+  est dite à ce volume plutôt qu'à un niveau que Moli ne saurait pas remettre. Le son est dit par **Piper en local** (Wyoming), publié 5 minutes
+  sous un nom imprévisible (`GET /api/media/<128 bits>.wav`) : l'enceinte doit pouvoir joindre
+  Moli à `media_base`.
+- **Configuration** : `host`, `media_base` (Moli tel que l'enceinte le joint), et `port`
+  (8009), `tts` (`127.0.0.1:10200`), `voice`, `volume` (le niveau de départ des annonces, 50),
+  `quiet_hours` (`false` ; `true` : rien n'est dit pendant les heures calmes de la maison),
+  `quiet_when` (un point de la maison : rien n'est dit tant qu'il vaut `true`).
+
+```toml
+[[driver]]
+id = "home_mini"
+kind = "cast"
+[driver.options]
+host = "192.168.1.x"
+media_base = "http://192.168.1.y:8790"
+quiet_hours = true
+quiet_when = "maison:ne_pas_deranger/on"   # facultatif
+```
+
+- **Secrets** : aucun à fournir ; `cast_identity`, l'empreinte du certificat d'identité, est
+  gardée au premier contact.
+- **Points** : ceux de `moli-announce`, comme pour le Sonos et l'AirPlay (`announce`,
+  `announce_volume`, `quiet`, `quiet_until`, `speaking` dès que l'enceinte passe à `PLAYING`).
+- **Pièges** : ⚠️ **ce que l'enceinte jouait s'arrête** (radio, musique castée depuis un
+  téléphone) : le *Default Media Receiver* prend sa place, comme avec Home Assistant. La
+  présence est testée par une simple connexion TCP, qui ne coupe rien. Une annonce qui n'est
+  pas finie dans sa durée plus 30 s est abandonnée.
+- **Identité** : l'adresse `host`.
+- **Tests** : DeviceAuth sur des signatures réelles (l'identité qui couvre le certificat TLS
+  qu'elle a signé, pas un autre ; une autre identité, un nonce rejoué, un algorithme dégradé ou
+  une réponse refusée : refusés), une annonce entière contre une fausse enceinte (l'ordre des messages, le volume
+  de l'annonce puis celui d'avant, l'adresse et le type du son, la session arrêtée), un son
+  refusé ou coupé (`LOAD_FAILED`, `ERROR`, `INTERRUPTED`) qui remet quand même l'enceinte, une
+  enceinte muette abandonnée à temps, la durée lue dans l'en-tête du WAV.
+
 ## `philips` : télé Philips Android (`crates/moli-philips`)
 
 - **Couvre** : alimentation, volume, sourdine, Ambilight, application en cours, touches de télécommande (appuyées ou **maintenues**) ; côté Android : **ouvrir une appli** et **ce qui se joue** (titre, image, lecture/pause ; avec ADB, quelle que soit l'appli).
@@ -1161,13 +1434,14 @@ mac = "aa:bb:cc:dd:ee:ff"   # pour le Wake-on-LAN
 # api_version = 6           # défaut
 # adb = true                # ce que joue toute appli (débogage réseau de la télé allumé)
 # overlay = true            # notifications par-dessus l'image (appli TvOverlay sur la télé)
+# hidden_apps = ["org.example.unused", "Old App"]  # absentes de `apps`, ouvrables par paquet
 ```
 
 - **Côté Android** (le cœur `moli_androidtv::tv`, réutilisable pour toute Google TV ; `src/android.rs` du pilote n'y ajoute que les touches JointSpace, appuyées ou maintenues) : Android TV Remote v2 (TLS **6466**, certificat client, messages protobuf préfixés d'un varint ; la télé parle d'abord, ping toutes les 5 s, connexion morte après 16 s de silence) et Google Cast (TLS **8009**, enveloppe protobuf autour de JSON : état du récepteur puis canal média de l'appli). Deux connexions tenues par ce cœur, que le pilote fait tourner à côté de JointSpace, reprises de 5 s à 60 s (veille profonde = ports fermés). Un ordre donné pendant une coupure est refusé, jamais rejoué.
 - **ADB** (`adb = true`, `moli_androidtv::adb`) : sur une Google TV, Cast ne dit rien de ce qu'une appli ouverte sur la télé joue (vu sur une Philips le 3 nov. : 10 jours de Netflix, YouTube, Disney+ sans un titre). Les sessions média d'Android le disent toutes : `dumpsys media_session` toutes les 3 s, par ADB sur TCP **5555** (« débogage réseau » dans les options pour les développeurs de la télé). Client ADB natif (en-têtes de 24 octets, `CNXN`/`AUTH`/`OPEN`/`WRTE`/`CLSE`) ; la clé RSA 2048 de Moli est créée au premier démarrage (secret `adb_key`), le jeton de la télé signé en PKCS #1 v1.5 comme le fait `adb`. Clé inconnue : envoyée au format Android, la télé demande sur son écran (avertissement sur le pilote : cocher « Toujours autoriser ») ; sans réponse, pas de nouvelle question avant 10 min. Titre, sous-titre (chaîne, série), état, position ramenée à l'heure de la télé (`/proc/uptime`) ; ni durée ni image (`dumpsys` ne les donne pas) : celles de Cast quand Cast voit le même titre. Une position n'est republiée que si elle saute (> 3 s d'écart avec la prévue : le tableau de bord la fait avancer seul). ADB sans TLS seulement (le débogage sans fil d'Android 11, appairé par code, n'est pas pris).
 - **Incrustations** (`overlay = true`, `moli_androidtv::overlay`) : l'appli **TvOverlay** (Play Store, gratuite) dessine des notifications par-dessus ce qui passe, dans un coin, quelques secondes : titre, message, image, ou **vidéo en direct** (RTSP, HLS). API REST en HTTP sur le port **5001**. Point `notify` en écriture : un texte (le message), ou un objet JSON de ses champs (`title`, `message`, `image`, `video`, `corner` = `bottom_end`…, `duration` en s, `smallIcon` = `mdi:…`) ; un champ inconnu est refusé tout de suite. Télé éteinte : refusé sans attendre. Envoi hors de la boucle du pilote. Installation : depuis le Play Store, puis par ADB `appops set com.tabdeveloper.tvoverlay SYSTEM_ALERT_WINDOW allow` (aucun menu de la télé ne le permet) et `dumpsys deviceidle whitelist +com.tabdeveloper.tvoverlay` ; son horloge à l'écran se cache par `POST /set/overlay {"clockOverlayVisibility": 0}`. Exemple vérifié le 3 nov. : la sonnette en direct, flux du go2rtc de Frigate en vidéo seule (`#media=video`, sinon son par-dessus le programme), `{"title": "Sonnette", "video": "rtsp://<nvr>:8554/sonnette", "corner": "bottom_end", "duration": 30}`.
 - **Secrets** : `username`, `password` (identifiants d'appairage JointSpace, posés par l'humain), `cert` écrit par le pilote ; `atv_cert` / `atv_key` (PEM, l'appairage Android TV Remote **repris de HA**, `.storage/androidtv_remote_*.pem`, par tube) ; `atv_pin`, `cast_pin`, `adb_key` écrits par le pilote. Le pilote ne fait **pas** l'appairage lui-même (provenance des identifiants : à vérifier, probablement repris de HA).
-- **Points** : `power`, `volume` (0 à max lu sur la télé, 60 par défaut), `mute`, `ambilight` **écrivables** ; `app` : l'appli au premier plan (paquet Android, dit par Android TV Remote : JointSpace ne la connaît pas sur une Google TV), **écrire** un paquet, un lien ou le nom d'une appli connue (Netflix, YouTube, Disney+, Prime Video, Jellyfin, Moonlight) l'ouvre : son lien web d'abord (une Google TV peut refuser `market://launch?id=…`, vu sur une Philips le 9 oct.), puis celui du Store (`moli_androidtv::remote::app_links`). L'ordre attend la réponse de la télé : l'appli à l'écran ou 1 s sans refus = ouverte ; tous les liens refusés = erreur « la télé a refusé d'ouvrir … », dite à qui a demandé ; `media_app`, `media_state` (`playing`, `paused`, `buffering`, `idle`), `media_title`, `media_subtitle`, `media_image` (URL), `media_duration`, `media_position` (s) en lecture (ADB d'abord quand il voit un titre, sinon Cast ; `media_app` vide pour ADB : le point `app` dit l'appli) ; `media_control` (`play`, `pause`, `stop`) en écriture seule : par Cast s'il voit ce qui joue, sinon touche média par la télécommande Android ; `key` en **écriture seule** (enum de 24 touches : curseurs, `Confirm`, `Back`, `Home`, lecture, volume, chaînes, `Source`, `WatchTV`…) ; `hold` en **écriture seule** : une flèche, `FastForward` ou `Rewind` **maintenue** (`RemoteDirection` `START_LONG` d'Android TV Remote) jusqu'à `release` (`END_LONG`), comme sur la vraie télécommande : dans YouTube, droite maintenue fait défiler la vidéo avec l'aperçu (vu le 3 nov. : 0:22 → 0:52 en 4 s). Une autre touche maintenue lâche la première ; lâchée d'office au bout de 20 s (téléphone parti) ou si la télécommande se coupe. La télécommande du tableau de bord maintient une flèche gardée 450 ms (bouton, ou glissé sur le pavé tactile sans lever le doigt).
+- **Points** : `power`, `volume` (0 à max lu sur la télé, 60 par défaut), `mute`, `ambilight` **écrivables** ; `app` : l'appli au premier plan (paquet Android, dit par Android TV Remote : JointSpace ne la connaît pas sur une Google TV), **écrire** un paquet, un lien ou le nom d'une appli connue (Netflix, YouTube, Disney+, Prime Video, Jellyfin, Moonlight) l'ouvre : son lien web d'abord (une Google TV peut refuser `market://launch?id=…`, vu sur une Philips le 9 oct.), puis celui du Store (`moli_androidtv::remote::app_links`). Avec `adb = true`, `apps` donne en lecture les applis activées (« nom=paquet » par ligne, applis système connues comprises) et ouvrir un paquet passe par ADB (`cmd package resolve-activity` puis `am start -n`, avec `am start` en repli), ce qui évite les liens Store refusés par certaines télés ; `hidden_apps` retire du point les paquets ou noms qu'on n'utilise pas. L'ordre attend la réponse de la télé : l'appli à l'écran ou 1 s sans refus = ouverte ; tous les liens refusés = erreur « la télé a refusé d'ouvrir … », dite à qui a demandé ; `media_app`, `media_state` (`playing`, `paused`, `buffering`, `idle`), `media_title`, `media_subtitle`, `media_image` (URL), `media_duration`, `media_position` (s) en lecture (ADB d'abord quand il voit un titre, sinon Cast ; `media_app` vide pour ADB : le point `app` dit l'appli) ; `media_control` (`play`, `pause`, `stop`) en écriture seule : par Cast s'il voit ce qui joue, sinon touche média par la télécommande Android ; `key` en **écriture seule** (enum de 24 touches : curseurs, `Confirm`, `Back`, `Home`, lecture, volume, chaînes, `Source`, `WatchTV`…) ; `hold` en **écriture seule** : une flèche, `FastForward` ou `Rewind` **maintenue** (`RemoteDirection` `START_LONG` d'Android TV Remote) jusqu'à `release` (`END_LONG`), comme sur la vraie télécommande : dans YouTube, droite maintenue fait défiler la vidéo avec l'aperçu (vu le 3 nov. : 0:22 → 0:52 en 4 s). Une autre touche maintenue lâche la première ; lâchée d'office au bout de 20 s (téléphone parti) ou si la télécommande se coupe. La télécommande du tableau de bord maintient une flèche gardée 450 ms (bouton, ou glissé sur le pavé tactile sans lever le doigt).
 - **Ambilight** : `ambilight` (allumé / éteint), `ambilight_mode` (énumération, les mots de Moli pour `styleName` / `menuSetting` de `ambilight/currentconfiguration` : `standard`, `natural`, `vivid`, `game`, `comfort`, `relax` suivent l'image ; `hot_lava`, `deep_water`, `fresh_nature`, `warm_white` (ISF) sont les ambiances fixes de la télé ; `music` et `party` suivent le son) et `ambilight_color` (« #rrggbb » : une seule couleur tout autour, `FOLLOW_COLOR` / `MANUAL_HUE`, teinte, saturation et luminosité de 0 à 255). Écrire un mode ou une couleur allume l'Ambilight s'il est éteint. Lus à chaque tour : un réglage que Moli ne sait pas nommer laisse `ambilight_mode` vide ; la configuration brute est écrite une fois au journal du pilote (`ambilight`) à chaque changement, pour ajouter un mot. Une scène les règle par ses `orders`.
 - **Pièges** : la télé route sur l'en-tête `Host` **complet** : sans le port, elle répond 404 (d'où le `Host` avec port de `PinnedHttps`). Allumage : WoL puis 5 essais espacés de 2 s (l'API se réveille après). Extinction : `powerstate = Standby`, sinon touche `Standby` **seulement si** la télé est allumée (la touche bascule). Un appui de touche n'est jamais rejoué. En veille profonde l'API dort : appareil hors ligne et `power = false`.
 - **Identité** : ⚠️ l'id natif est **l'adresse `host`** (`ctx.device_id(&config.host)`), pas un identifiant de l'appareil : un changement d'IP créerait un nouvel appareil.
@@ -1185,16 +1459,17 @@ id = "box"
 kind = "androidtv"
 [driver.options]
 host = "192.168.1.x"
-# adb = true       # ce que joue toute appli (débogage réseau de la box allumé)
+# adb = true       # ce que joue toute appli, applis installées et lancement (débogage réseau allumé)
 # overlay = true   # notifications par-dessus l'image (appli TvOverlay sur la box)
+# hidden_apps = ["org.example.unused", "Old App"]  # absentes de `apps`, ouvrables par paquet
 ```
 
 - **Secrets** : `atv_cert` et `atv_key` (PEM de l'appairage Android TV Remote, **repris de Home Assistant**, par un tube), lus par le cœur ; sans eux le pilote démarre quand même, **Cast seul** (ce qui est casté, play/pause ; aucune touche, aucune appli à ouvrir). `atv_pin`, `cast_pin` et `adb_key` sont écrits par le cœur, comme pour `philips`. Appairage, formats et pièges : section `philips`.
-- **Points** : `power` en **lecture seule**, l'état que dit la télécommande Android (vide sans appairage : Cast ne dit pas si l'écran est allumé) ; `app` : l'appli au premier plan (paquet Android), **écrire** un paquet, un lien ou le nom d'une appli connue l'ouvre (l'ordre attend la réponse de la box : l'appli à l'écran, ou un refus dit à qui a demandé) ; `key` en écriture seule (énumération de 23 touches : curseurs, `Confirm`, `Back`, `Home`, `Options`, `Info`, lecture, volume, chaînes, `Source`) ; `hold` en écriture seule (une flèche, `FastForward` ou `Rewind` maintenue jusqu'à `release`) ; `text` en écriture seule (le champ ouvert, un retour à la ligne final = Entrée) ; `media_control` (`play`, `pause`, `stop`) en écriture seule ; `media_app`, `media_state` (`playing`, `paused`, `buffering`, `idle`), `media_title`, `media_subtitle`, `media_image`, `media_duration`, `media_position` (s) en lecture ; `notify` en écriture seule si `overlay = true`.
+- **Points** : `power` en **lecture seule**, l'état que dit la télécommande Android (vide sans appairage : Cast ne dit pas si l'écran est allumé) ; `app` : l'appli au premier plan (paquet Android), **écrire** un paquet, un lien ou le nom d'une appli connue l'ouvre (l'ordre attend la réponse de la box : l'appli à l'écran, ou un refus dit à qui a demandé) ; avec `adb = true`, un paquet (ou une appli listée par son nom) s'ouvre par ADB : Android donne d'abord l'activité de lancement (`cmd package resolve-activity` sur `MAIN`, sans catégorie : les applis comme Prime Video n'ont pas toujours de catégorie « lanceur ») et `am start -n <composant>` l'ouvre ; si la télé n'a pas cette commande, `am start -p` avec le lanceur Leanback puis le lanceur ordinaire sert de repli. Une télé qui refuse `market://launch?id=…` ouvre quand même Molotov, et une appli dont l'intent de lancement ne se résout pas s'ouvre par son composant ; `apps` en **lecture** (avec `adb = true`) : les applis activées installées par un humain (`pm list packages -3 -e`), plus les applis connues activées installées par le constructeur comme applis système (YouTube, Prime Video, Netflix, Disney+ : repérées dans la liste complète des paquets), « nom=paquet » par ligne, triées par nom, relues à chaque connexion puis toutes les 2 min ; une appli désactivée n'est pas proposée, Android ne peut pas l'ouvrir ; `hidden_apps` (dans `[driver.options]`) retire du point les paquets ou noms qu'on n'utilise pas, sans empêcher une commande par paquet ; `key` en écriture seule (énumération de 23 touches : curseurs, `Confirm`, `Back`, `Home`, `Options`, `Info`, lecture, volume, chaînes, `Source`) ; `hold` en écriture seule (une flèche, `FastForward` ou `Rewind` maintenue jusqu'à `release`) ; `text` en écriture seule (le champ ouvert, un retour à la ligne final = Entrée) ; `media_control` (`play`, `pause`, `stop`) en écriture seule ; `media_app`, `media_state` (`playing`, `paused`, `buffering`, `idle`), `media_title`, `media_subtitle`, `media_image`, `media_duration`, `media_position` (s) en lecture ; `notify` en écriture seule si `overlay = true`.
 - **Ordres perdus** : une touche sans code Android connu, ou un ordre quand la télécommande est coupée, est refusé tout de suite et **jamais rejoué** (un appui compté deux fois vaut moins qu'un appui perdu).
 - **Limites** : pas d'alimentation en écriture (pas de Wake-on-LAN : la box se réveille à sa télécommande, par HDMI-CEC, ou reste allumée) ; pas de volume réglable, seulement les touches `VolumeUp`, `VolumeDown` et `Mute` (Moli ne lit pas le niveau, une box n'ayant pas d'API commune pour le dire) ; ni Ambilight ni aucun réglage de marque : c'est la contrepartie d'un pilote qui vaut pour n'importe quelle box. Le pilote n'interroge rien lui-même : il déclare la box joignable à chaque tour de 5 s, ce qui fait retenter les connexions coupées.
 - **Identité** : ⚠️ l'id natif est l'**adresse `host`** (`ctx.device_id(&config.host)`) : un changement d'IP créerait un nouvel appareil (même remarque que pour `philips`).
-- **Page Salon** : la box y apparaît quand `salon.tv` de `data/home.json` porte son id (`"salon": { "tv": "box:<host>" }`) : titre, appli, position, télécommande, raccourcis d'applis. L'étiquette de pièce seule ne suffit pas : la page ne choisit pas sa télé d'après la pièce.
+- **Page Salon** : la box y apparaît quand `salon.tv` de `data/home.json` porte son id (`"salon": { "tv": "box:<host>" }`) : titre, appli, position, télécommande, raccourcis d'applis. Quand la télé liste ses applis (point `apps`), la page montre ses favoris (Netflix, YouTube, Disney+, Prime Video, CANAL+, TV, Molotov) et « Voir toutes les applis » ouvre les autres ; sinon elle retombe sur la liste Android écrite en dur. L'étiquette de pièce seule ne suffit pas : la page ne choisit pas sa télé d'après la pièce.
 - **Tests** : chaque touche de `KEYS` a son code Android ; une touche de maintien inconnue est refusée.
 
 ## `appletv` : Apple TV (`crates/moli-appletv`)
@@ -1241,7 +1516,36 @@ kind = "frigate"
 # go2rtc = "http://nvr.example:1984"      # images ET direct par go2rtc, au lieu de l'API
 # streams = { jardin = "camera-jardin" }  # caméra Frigate → flux go2rtc, si les noms diffèrent
 # review = { host = "nvr.example", port = 8971, user = "moli" }  # le passé (frise, événements, clips, zones)
+# plate_wait_s = 15                     # délai de lecture d'une plaque avant « voiture inconnue »
+# plate_tolerance = 0                  # erreurs de lecture admises face à une plaque connue (0 : la même)
+# h264 = { url = "http://nvr.example:5011", cameras = ["jardin"] }  # enregistrements H.265 convertis
 ```
+
+- **Voitures et plaques** (Frigate avec `lpr`) : `last_car` (texte, par caméra) est le nom de la
+  dernière voiture de la maison reconnue, redit à chaque passage. `car_unknown` (par zone, nombre,
+  sémantique `Occupancy`) compte les voitures de la zone dont la plaque n'est pas connue : à mettre
+  dans l'alarme à la place de `car`, pour que les voitures de la maison passent. Plaques connues :
+  `lpr.known_plates` de Frigate, lues par `review` (lettres et chiffres seuls, la même plaque ;
+  `plate_tolerance` admet des erreurs de lecture, mais une plaque voisine passe alors pour une voiture
+  de la maison), ou le nom que Frigate donne (`tracked_object_update`, `type: lpr`, avec la tolérance
+  réglée dans Frigate). Une plaque ne prouve pas qui conduit : une plaque copiée passe, comme la
+  voiture de la maison conduite par un autre. Une voiture compte
+  après `plate_wait_s` sans plaque connue (lecture en 2 à 12 s ; une plaque jamais lue, de nuit ou
+  de dos, compte aussi, plus tard). Une voiture garée (`stationary`) ne compte pas ; une voiture
+  arrivée en roulant et arrêtée avant la lecture (camion au portail) compte quand même, 10 s. Les
+  zones connues, `car_unknown` vaut 0 (un capteur sans valeur passe pour muet dans l'alarme).
+
+- **H.264** (facultatif, `h264`, avec `review`) : pour une caméra qui enregistre en H.265, que
+  certains navigateurs ne lisent pas. La page le teste (`canPlayType` de `hvc1`/`hev1`) et demande l'enregistrement avec `h264=true` ;
+  pour une caméra de `cameras`, Moli le prend alors au convertisseur (`GET /<caméra>/<début>/<fin>.mp4`,
+  MP4 fragmenté au fil de l'encodage : pas de longueur, pas d'avance dans le clip), sinon à Frigate
+  comme avant ; s'il est occupé ou en échec, l'enregistrement tel quel. Le convertisseur est dans
+  `integrations/frigate/h264/` (`converter.py`, un exemple de service compose) : à côté de Frigate,
+  dans son image, VAAPI sinon processeur (`nice`, deux fils), deux conversions à la fois, une heure
+  de vidéo au plus, 30 min de conversion au plus, un lecteur muet 30 s lâché. Il lit toutes les
+  caméras de Frigate : il ne répond qu'avec le **jeton** partagé (`H264_TOKEN` de son côté,
+  `moli-os secrets set <instance> h264_token` de celui de Moli ; sans jeton, il ne démarre pas et
+  Moli ne l'appelle pas). HTTP en clair : son port sur l'adresse du réseau de la maison seulement.
 
 - **go2rtc** (facultatif) : un go2rtc qui lit les mêmes caméras (celui de Frigate quand son port
   est ouvert, ou un autre). Images par `GET /api/frame.jpeg?src=<flux>` ; **direct** WebRTC joué
@@ -1339,8 +1643,8 @@ name = "Bambu A1"              # optionnel
 ## `shelly` : Shelly Gen2 et suivants (`crates/moli-shelly`)
 
 - **Couvre** : Shelly Plus, Pro, Gen3, Gen4 alimentés (sorties `switch`, compteurs `em`/`emdata`
-  du Pro 3EM, `em1`/`em1data`, `pm1`, entrées, température). Pas encore : volets, lumières,
-  capteurs sur pile, Gen1.
+  du Pro 3EM, `em1`/`em1data`, `pm1`, entrées, température) ; sur pile, écoutés sur MQTT
+  (détecteur de fuite Flood Gen4 : `flood`, `devicepower`). Pas encore : volets, lumières, Gen1.
 - **Protocole** : websocket local `ws://<hôte>/rpc` (JSON-RPC 2.0). Au départ
   `Shelly.GetDeviceInfo`, `GetConfig`, `GetStatus` ; ensuite l'appareil pousse ses changements
   (`NotifyStatus`, `NotifyFullStatus` ; un Pro 3EM toutes les 5 s) ; état complet relu chaque
@@ -1357,8 +1661,28 @@ host = "192.168.1.x"
 # mac = "aa:bb:cc:dd:ee:ff"   # pour le retrouver même avant qu'il ait répondu une fois
 ```
 
+- **Sur pile** (`src/mqtt.rs`) : l'appareil dort (Flood Gen4 : 2 à 3 s éveillé pour une fuite,
+  un réveil toutes les 12 h) et n'est jamais interrogé. Il publie sur le broker de la maison
+  (« RPC status notifications over MQTT ») les mêmes `NotifyStatus` / `NotifyFullStatus` que sur
+  le websocket, sur `<préfixe>/events/rpc` ; Moli s'y abonne. Appareils déclarés au premier état
+  complet (chaque réveil en commence un) ; une alarme entendue avant, Moli redémarré entre deux
+  réveils, va à l'appareil connu par la MAC qui termine l'identifiant de l'expéditeur.
+  Disponibilité : vrai à chaque message ; faux après deux périodes de réveil et une heure de
+  silence (25 h tant que `sys.wakeup_period` est inconnu), le signal d'une alerte « muet ».
+  Lecture seule (ordres refusés). Messages ni retenus ni gardés par le broker : une fuite dite
+  pendant une coupure de Moli est entendue au réveil suivant.
+
+```toml
+[[driver]]
+id = "fuite-pompe"
+kind = "shelly"
+[driver.options]
+mqtt = { host = "192.168.1.x", topic_prefix = "shellyfloodg4-<mac>", username = "moli", name = "Fuite pompe" }
+```
+
 - **Secrets** : `password` (facultatif) si l'appareil est protégé (digest SHA-256, utilisateur
-  `admin`). Sans mot de passe rangé, l'instance attend avec la commande à taper.
+  `admin`). Sans mot de passe rangé, l'instance attend avec la commande à taper. Sur pile :
+  `mqtt_password`, celui du compte de Moli sur le broker. `host` et `mqtt` s'excluent.
 - **Appareils** : le boîtier `<mac>` (signal, mise à jour disponible, entrées, température, et
   le compteur d'un Pro 3EM), `<mac>_switch_<n>` par sortie (`on` ✎, puissance, énergie
   consommée et restituée en kWh, alertes), `<mac>_em1_<n>` / `<mac>_pm1_<n>` par voie.
@@ -1367,7 +1691,8 @@ host = "192.168.1.x"
 - **Adresse qui change** : suivi par MAC (`moli_net::lan::relocate`), identité vérifiée par
   `Shelly.GetDeviceInfo` avant d'adopter la nouvelle adresse.
 - **Tests** : `src/model.rs` sur les captures réelles `integrations/shelly/fixtures/`
-  (Pro 4PM, Pro 3EM, notification) ; `src/rpc.rs` (digest).
+  (Pro 4PM, Pro 3EM, notification, Flood Gen4 entendu sur MQTT) ; `src/mqtt.rs` (messages,
+  silence, options) ; `src/lib.rs` (`host` ou `mqtt`) ; `src/rpc.rs` (digest).
 
 ## `tapo` : ampoules et prises TP-Link Tapo (`crates/moli-tapo`)
 
@@ -1375,7 +1700,7 @@ host = "192.168.1.x"
 - **Protocole** : 100 % local, HTTP (port 80) avec le chiffrement **KLAP v2** : `handshake1` / `handshake2`, cookie `TP_SESSIONID`, AES-128-CBC + signature SHA-256. Interrogation toutes les 5 s.
 - **Configuration** : `host`, `port` (80 par défaut), `mac` (facultative : pour retrouver l'ampoule si la box lui donne une autre adresse avant que Moli ait appris sa MAC).
 - **Secrets** : `auth_hash` = `sha256(sha1(utilisateur) + sha1(mot de passe))` en base64, comme HA le garde ; jamais le mot de passe. `moli-os secrets set <instance> auth_hash`.
-- **Points** (selon ce que l'appareil annonce), **tous écrivables** : `on`, `brightness` (1-100 %), `color_temp` (2500-6500 K), `hue` (0-360), `saturation` (%).
+- **Points** (selon ce que l'appareil annonce), **tous écrivables** : `on`, `brightness` (1-100 %), `color_temp` (2500-6500 K), `hue` (0-360), `saturation` (%), et avec la teinte `color` (`#rrggbb`, la teinte et la saturation à pleine luminosité ; vide en blanc). Une température de 0 (la lampe affiche une couleur) n'est pas publiée : `color_temp` garde le dernier blanc.
 - **Identité** : `device_id` renvoyé par l'appareil (à défaut : l'adresse `host`). Nom = `nickname` décodé.
 - **Adresse qui change** : comme les profils (`profils.md`, « Une adresse qui change », même `moli_net::lan::relocate`, même `data/addresses.json`) : injoignable (3 relevés en marche, ou au démarrage), l'ampoule est cherchée par sa MAC (retenue, sinon celle de `mac`) ; une candidate n'est prise que si elle réussit la poignée de main KLAP avec la clé du compte (`handshake1` prouve que l'appareil la connaît avant que Moli envoie quoi que ce soit) **et** donne le même `device_id`. Journal « retrouvé à une nouvelle adresse ». Une autre ampoule à une adresse apprise n'est jamais prise ; à l'adresse de la config, jamais seule quand la MAC de la sienne est connue (coupée au mur des heures, c'est normal, et toutes les ampoules du compte réussissent la poignée de main) : pour remplacer une ampoule à la même adresse, donner sa MAC dans `mac`. Une adresse ou une MAC changée par une personne est obéie. Tant qu'elle est introuvable, chaque minute : l'adresse où elle a répondu la dernière fois, puis celle de la config. En marche, un autre `device_id` à l'adresse arrête le pilote (relancé, il cherche).
 - **Pièges** : ampoule coupée au mur : statut `waiting` et nouvel essai chaque minute. Session expirée : une nouvelle poignée de main, une fois. Un changement de teinte/saturation remet `color_temp` à 0 (et inversement côté appareil).
@@ -1445,6 +1770,33 @@ hosts = ["192.168.1.x"]   # adresses interrogées directement
 - **Tests** : aucun ne touche le réseau. Messages comparés à ceux du manuel, les deux fixtures (construites d'après le manuel, **pas des captures**), réponses incomplètes ou farfelues, identifiants ; table des lumières : publication, 3 relevés manqués, retour, ordre refusé à une lumière muette ou trop ancienne, lumière qui répond non déplacée, lumière muette suivie, adresse reprise, `discovery = false`, plafond ; options, ordres bornés, valeurs publiées. **La boucle UDP elle-même (`run`, `Session`) n'est couverte par aucun test.**
 - **Pièges attendus, à confirmer sur du matériel** : multidiffusion filtrée par certains Wi-Fi (donner `hosts`) ; machine à plusieurs interfaces (le `scan` part par la route par défaut) ; `devStatus` peut-être en retard sur un ordre.
 - **Sources** : manuel de l'API locale de Govee ; lus pour comprendre, sans rien copier : `govee-local-api` et l'intégration `govee_light_local` de Home Assistant (Apache-2.0 toutes deux). Aucune donnée reprise, donc rien dans `NOTICE`.
+
+## `wled` : rubans et lampes WLED (`crates/moli-wled`)
+
+- **Couvre** : marche/arrêt, luminosité, couleur, effet. Une instance = un contrôleur WLED (ESP8266 ou ESP32).
+- **Protocole** : 100 % local, API JSON de WLED en HTTP (80), sans compte ni secret. `GET /json/si` (état et description, 5 s entre deux relevés), `GET /json/eff` (les effets, au démarrage puis quand la version ou leur nombre change), `POST /json/state` (les ordres). Une connexion par échange, pas le websocket de WLED : un ESP8266 en accepte très peu à la fois, et sa page et ses applis s'en servent.
+- **Configuration** :
+
+```toml
+[[driver]]
+id = "wled"
+kind = "wled"
+[driver.options]
+host = "192.168.1.x"
+# port = 80
+# mac = "aa:bb:cc:dd:ee:ff"   # pour le retrouver s'il change d'adresse avant d'avoir été vu
+# poll_secs = 5               # 1 à 3600
+# transition_ms = 700         # fondu des ordres de Moli, 0 à 60000 ; défaut : celui du contrôleur
+```
+
+- **Secrets** : aucun. L'API n'a pas d'authentification : tout appareil du réseau peut piloter la lumière.
+- **Identité** : la MAC (`info.mac`). Comme `shelly`, un contrôleur injoignable est cherché ailleurs sur le réseau par sa MAC et suivi ; un autre WLED à son adresse est refusé.
+- **Points** : `on` ✎, `brightness` ✎ (1-100 %), `color` ✎ (`#rrggbb`, si `leds.lc` dit que les LED ont des couleurs), `effect` ✎ (les noms que le contrôleur annonce, sans les numéros réservés `RSVD` ni les doublons), `rssi`. Couleur et effet lus sont ceux du segment principal.
+- **Ordres** : demandés avec `"v": true`, donc WLED répond l'état obtenu, et c'est **lui** qui est publié ; une version qui ne répond que `success` est relue. Une couleur ou un effet va à **tous** les segments en service. Une couleur arrête l'effet (`Solid`) : la plupart des effets dessinent avec une palette et la cacheraient. Régler la luminosité, la couleur ou l'effet allume la lumière.
+- **Pièges** : `503` quand un autre client occupe son seul tampon JSON (un nouvel essai après 0,2 s). Chaque échange est borné à 2 s : un ordre derrière un relevé muet est répondu dans le temps du hub. **Hors ligne après 3 relevés manqués**, puis nouvel essai chaque minute. Un contrôleur garde le nom « WLED » tant que personne ne le change : `native_name` = « WLED <4 derniers chiffres de la MAC> ».
+- **Pas encore** : préréglages, palettes, vitesse et intensité des effets, canal blanc, un appareil par segment, découverte mDNS.
+- **Tests** : lecture des deux captures réelles anonymisées (`integrations/wled/fixtures/`), effets, ordres, segments ; et le pilote entier à travers le hub face à un faux contrôleur sur `127.0.0.1` : état publié d'après la réponse, changement fait ailleurs, `503`, ancienne version, contrôleur muet puis revenu, autre contrôleur refusé.
+
 ## `igd` : box internet (`crates/moli-igd`)
 
 - **Couvre** : toute passerelle UPnP IGD (Livebox, Freebox…) : connexion, IP publique, durée, débit de ligne. **Lecture seule.**
@@ -1549,12 +1901,27 @@ pièces ; il commande ensuite les membres en origine `system` (journal : `lumina
 - **Lecture** : chaque événement d'un membre recalcule l'état (une ampoule injoignable n'est
   jamais allumée ; le luminaire est allumé si une ampoule joignable l'est et que le relais
   n'est pas coupé). Membres de toute marque, par sens (`OnOff`, `Brightness` en % ou sur 254,
-  `ColorTemp`, `Color` texte ; « ON »/« OFF » ou booléen).
+  `ColorTemp` en mireds ou en kelvins (convertis : le luminaire parle toujours en mireds),
+  `Color` texte ; « ON »/« OFF » ou booléen).
 - **Ordres** (fonction pure `plan`, testée) : éteindre → les ampoules joignables, le relais
   seulement si aucune ne répond ; allumer ou régler → le relais d'abord s'il est coupé
   (réponse dès qu'il a obéi, puis les ampoules réglées en tâche de fond quand elles
   reviennent, 15 s au plus), sinon les ampoules (allumées puis réglées) ; aucune ampoule
   joignable sans relais → refus « coupée à l'interrupteur ».
+- **Groupe** (`group`, facultatif, #396) : un groupe du pont (`z2m:group-<id>`, voir
+  Zigbee2MQTT › Groupes) dont les membres sont exactement les ampoules. Un ordre que toutes
+  les ampoules reçoivent à l'identique part au groupe, en un seul message que le réseau porte
+  à toutes à la fois (moins d'ordres perdus qu'une ampoule après l'autre) ; il passe par le
+  hub comme les autres (garde, heures calmes, journal). L'état reste lu ampoule par ampoule.
+  Retour à l'envoi ampoule par ampoule quand le groupe manque ou ne répond pas, quand ses
+  membres ne sont pas les ampoules (signalé dans les journaux, à nouveau à chaque changement
+  du groupe : une ampoule de trop pourrait allumer une autre pièce, une ampoule absente
+  resterait éteinte), quand une ampoule ne répond pas ou que les ampoules ne reçoivent pas
+  toutes la même chose, quand le groupe n'a pas un des réglages demandés (une couleur, un
+  blanc), ou si le groupe refuse l'ordre. `check-config` refuse un `group` qui n'est pas un id d'appareil, qui est une
+  ampoule, qui sert à deux luminaires, ou un luminaire à groupe sans ampoules. Le groupe est
+  un membre du luminaire : caché dans les pièces avec ses ampoules, et absent du détail
+  « ampoule par ampoule ».
 
 ## `dehors` : la météo dehors, mesurée ou prévue, et le soleil (`crates/moli-outdoor`, #210, #258)
 
@@ -1717,29 +2084,36 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
 - **Config** : `kind = "pushover"`, options facultatives `devices` (noms des appareils Pushover, 10 au plus ; tous ceux du compte si vide), `priority` (-2 à 1, 0 par défaut), `sound`, `per_minute` (1 à 30, 5 par défaut), `per_hour` (`per_minute` à 600, 30 par défaut). Secrets `token` (jeton de l'application) et `user` (clé de l'utilisateur ou du groupe), 30 lettres et chiffres chacun.
 - **Points** : `push` (texte, écriture : « Titre\nMessage », ou une seule ligne titrée « Moli »), `remaining` (messages restants du mois).
 - **Identité** : un appareil `pushover` par instance. Le point `push` le range avec les téléphones de l'appli Moli : canal `telephone` des automatismes, rappels de l'assistant.
-- **Pièges** : clés et appareils vérifiés au démarrage (`users/validate.json`) ; un refus arrête le pilote. Plafond d'envois par instance, au-delà le message est refusé et journalisé. Un 4xx pendant les envois les arrête jusqu'au redémarrage (Pushover bloque une adresse qui insiste), un 429 jusqu'à la remise à zéro du quota ; réseau et 5xx ne font échouer que le message. Pas de HTML (`html=0`), d'URL ni de pièce jointe ; titre coupé à 250 caractères, message à 1 024. Les clés ne sont jamais dans une erreur ni dans le `Debug`.
-- **Tests** : `src/api.rs` et `src/lib.rs` sur un faux Pushover scripté : envoi et options, encodage, coupure, plafond, clés refusées, appareils inconnus, quota épuisé puis reprise, pannes.
+- **Pièges** : clés et appareils vérifiés au démarrage (`users/validate.json`) ; un refus arrête le pilote. Plafond d'envois par instance, au-delà le message est refusé et journalisé. Un 4xx pendant les envois les arrête jusqu'au redémarrage (Pushover bloque une adresse qui insiste), un 429 jusqu'à la remise à zéro du quota ; réseau et 5xx ne font échouer que le message. Pas de HTML (`html=0`) ni d'URL ; l'image d'une caméra jointe par un automatisme part en `attachment` (`multipart`, 5 Mo au plus, sinon texte seul) ; titre coupé à 250 caractères, message à 1 024. Les clés ne sont jamais dans une erreur ni dans le `Debug`.
+- **Tests** : `src/api.rs` et `src/lib.rs` sur un faux Pushover scripté : envoi et options, image jointe (formulaire, trop grande, pas une image), encodage, coupure, plafond, clés refusées, appareils inconnus, quota épuisé puis reprise, pannes.
 
 ## `presence` : qui est à la maison (`crates/moli-presence`)
 
 - **Couvre** : la présence de chaque personne d'après le Wi-Fi de son téléphone, en local
   (sans appli ni cloud), comme les trackers `ping`/`nmap` de HA.
 - **Protocole** : toutes les `every` s (60), un datagramme UDP vers chaque adresse du réseau
-  (`network`, /24 à /30), puis lecture de `/proc/net/arp` (table des voisins de l'hôte :
+  (`network`, /24 à /30), sur le port 9 et sur le port Bonjour (5353, auquel un iPhone en
+  veille répond encore), puis lecture de `/proc/net/arp` (table des voisins de l'hôte :
   Moli est en réseau `host`) ; présent dès qu'une adresse Wi-Fi de la personne répond, absent
   après `away_after` min (10) sans signe. Rien n'est déclaré absent pendant ce délai au
   démarrage.
 - **Configuration** : `[[driver.options.person]]` avec `id`, `name`, `macs` (adresses Wi-Fi
   des téléphones ; iPhone : adresse privée « Fixe » pour le réseau de la maison).
 - **Points** : `home` (binaire, sémantique occupation), lecture seule.
+- **Le réseau a le dernier mot** : quand l'`id` d'une personne est aussi celui d'une personne
+  du carnet (`personnes:<id>`), `personnes:<id>/home` est vrai tant que ce pilote la voit sur le
+  réseau, quoi que dise la dernière position d'un téléphone muet (en veille, il n'envoie plus
+  rien mais reste sur le Wi-Fi). Absente seulement quand ses téléphones le disent **et** que le
+  réseau ne la voit plus. Le point `personnes:<id>/source` dit ce qui a décidé (`wifi` ou
+  `telephone`).
 - **Machines** : `[[driver.options.machine]]` avec `id`, `name`, `ip` (sur le réseau déclaré) : appareil « Machine » (`description` = son adresse), point `online` (allumée tant qu'elle répond, éteinte après deux relevés sans réponse). C'est l'équivalent de l'intégration `ping` de HA pour un ordinateur.
 
 ## `esphome` : satellites vocaux et appareils ESPHome (`crates/moli-esphome`)
 
 - **Couvre** : les appareils ESPHome. Les satellites vocaux (Home Assistant Voice Preview
   Edition, ou un ESP32-S3 monté à la main) : le mot de réveil, la conversation, la voix. Les
-  autres (prise mesurée, lecteur de compteur P1…) : leurs capteurs, capteurs binaires, capteurs
-  texte et interrupteurs.
+  autres (prise mesurée, lecteur de compteur P1, pompe à chaleur…) : leurs capteurs, capteurs
+  binaires, capteurs texte, interrupteurs, nombres (consignes) et listes de choix (modes).
 - **Protocole** : l'API native d'ESPHome, TCP **6053**, chiffrée par **Noise** — écrite depuis la
   spécification, **sans bibliothèque ESPHome** (`noise.rs`, `frame.rs`, `api.rs` ; identifiants et
   numéros de champs de `api.proto`, ESPHome 2026.3, version d'API 1.14). Une connexion tenue
@@ -1755,9 +2129,12 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
   l'appareil), `wake_word`, `say` (texte, 500 caractères). Tout autre appareil : un point par
   entité, de clé l'`object_id` de l'entité (sinon son nom), réduit en clé : minuscules, accents
   repliés, tout autre caractère (`-`, espace, `__`…) devient un seul `_`. Deux types qui
-  partagent une clé : le premier de capteur, capteur binaire, capteur texte, interrupteur la
-  garde, les autres prennent leur type en suffixe (`<clé>_switch`), quel que soit l'ordre de la
-  liste. Les interrupteurs s'écrivent (`OnOff`), le reste se lit. Les réglages de l'appareil
+  partagent une clé : le premier de capteur, capteur binaire, capteur texte, interrupteur,
+  nombre, liste de choix la garde, les autres prennent leur type en suffixe (`<clé>_switch`,
+  `_number`, `_select`), quel que soit l'ordre de la liste. Les interrupteurs s'écrivent
+  (`OnOff`) ; les nombres (`number` : bornes et pas de l'appareil, unité) et les listes de choix
+  (`select` : une énumération des options de l'appareil ; une liste vide n'a pas de point)
+  s'écrivent aussi, en réglages (`Config`) ; le reste se lit. Les réglages de l'appareil
   (catégorie `config` : `restart`, `safe_mode`, `factory_reset`…), ses diagnostics (catégorie
   `diagnostic` : Wi-Fi, uptime, adresse…) et les entités cachées par défaut sont laissés de
   côté ; au-delà de 500 entités, la connexion est refusée. Une valeur arrive telle quelle (les
@@ -1874,6 +2251,71 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
 - **Tests** : `src/model.rs` (adresse, prochaine collecte par type, collecte remplacée, type
   inconnu, nom manquant dans la langue), `src/lib.rs` (adresse vérifiée, requêtes encodées).
 
+## `calendar` : les jours et les calendriers de la maison (`crates/moli-calendar`)
+
+- **Couvre** : le genre du jour (week-end, jours fériés français) et des calendriers iCalendar
+  déposés dans le dossier `data`, pour les automatismes qui ne tournent pas pareil un jour calme
+  (annonces plus tard le matin, programme de chauffage…), et la page « Calendrier » du tableau
+  de bord. Rien ne sort de la maison ; un calendrier en ligne est seulement lu.
+- **Jours fériés** (`src/holidays.rs`) : calculés sur place. Les 11 jours fériés nationaux, dont
+  le lundi de Pâques, l'Ascension et le lundi de Pentecôte (Pâques par l'algorithme anonyme
+  grégorien de Meeus) ; avec `alsace_moselle`, le Vendredi saint et la Saint-Étienne.
+- **Calendriers** (`src/ics.rs`) : un fichier `.ics` par calendrier (RFC 5545), lu à la journée.
+  `VEVENT` seulement (`VTIMEZONE`, `VALARM`… sautés) ; `SUMMARY`, `DTSTART` (date, heure UTC,
+  `TZID` ou flottante, lue dans `timezone`), `DTEND` ou `DURATION`, `STATUS:CANCELLED` écarté ;
+  lignes repliées recollées, texte déséchappé. Un événement compte pour chaque jour local qu'il
+  touche (fin exclue ; un événement qui finit à minuit ne déborde pas sur le lendemain ; une fin
+  égale au début compte pour ce jour, comme le pont de l'Ascension 2027 du calendrier scolaire).
+  Répétition : `RRULE:FREQ=YEARLY` (`INTERVAL`, `COUNT`, `UNTIL`) ; toute autre règle n'est pas
+  suivie (l'événement compte une fois, compté dans le journal `calendar read … unrepeated`).
+- **Configuration** : `alsace_moselle` (`false`), `timezone` (`Europe/Paris`), et des
+  `[[driver.options.calendar]]` : `id` (minuscules, chiffres, `_`, `-` ; pas `days`), `name`,
+  `file` (chemin relatif au dossier `data`, sans `..` : un fichier hors du dossier est refusé
+  avec les options ; par défaut `calendars/<id>.ics`), `quiet` (`false`), `online` (`false`),
+  `color` (`#rrggbb`, facultative) ; `school_holidays_quiet` (`false`).
+- **Carnet de la famille** (`src/famille.rs`) : `famille.json` du dossier `data`, lu seulement
+  (jamais écrit), relu quand sa date ou sa taille change. Ses événements `quiet` (`day` à `last`
+  inclus) comptent dans `quiet_day` comme ceux d'un calendrier `quiet` ; pas de carnet : aucun.
+  Avec `school_holidays_quiet`, les vacances de `school_zone` aussi, lues dans la copie
+  `vacances-scolaires-<zone>.ics` écrite à côté par `GET /api/famille/vacances` (« enseignant »
+  écarté) ; copie absente : avertissement, et un jour ouvré reste inconnu. Carnet illisible :
+  avertissement, ce qui était lu reste compté.
+- **Calendriers en ligne** (`src/online.rs`) : `online = true` ; l'adresse secrète iCal est le
+  secret `url_<id>` de l'instance, donné par une personne de la maison dans Système › Calendrier
+  (`PUT /api/calendars/online`, `humain`, gardée à la maison ; 2048 caractères au plus ;
+  `webcal://` lu `https://`). Relue toutes les **10 minutes**, **2 minutes** après un échec ;
+  4 redirections au plus, jamais de `https` vers `http` ; la réponse doit être un `VCALENDAR` ;
+  écrite d'un coup (`.part` puis renommage) dans `file`. Adresse absente ou agenda injoignable :
+  avertissement du pilote, sans jamais l'adresse ; le fichier déjà reçu reste lu.
+- **Points** (lecture seule). Appareil `<instance>:days` (« Jours ») : `weekend`, `holiday`,
+  `holiday_name` (traduit, vide sinon), `workday` (ni week-end ni férié), `quiet_day` (week-end,
+  férié, ou un événement aujourd'hui dans un calendrier `quiet` ; `null` un jour ouvré tant
+  qu'un calendrier `quiet` n'a jamais été lu). Un appareil `<instance>:<id>` par calendrier :
+  `on`, `event` (noms du jour), `next` (`AAAA-MM-JJ`), `next_event`, `next_days`.
+- **Rythme** : points recalculés chaque minute (ils changent à minuit) ; chaque fichier relu
+  quand sa date ou sa taille change. Absent ou illisible : avertissement du pilote ; un
+  calendrier jamais lu est hors ligne, un calendrier déjà lu garde ses événements.
+- **Les mois à venir** (`src/upcoming.rs`) : pour `GET /api/calendars` et la carte « Calendrier »
+  de Système, chaque calendrier relu à la demande dans les mêmes fichiers que le pilote : ses
+  événements des **12 mois** à venir (un événement commencé avant aujourd'hui et pas fini y est ;
+  une répétition annuelle y revient), **200** au plus par calendrier (`more` au-delà), du premier
+  au dernier jour inclus ; et les jours fériés de la même période. Un fichier absent ou trop gros
+  est dit (`read: false`, `problem`), sans empêcher les autres.
+- **L'agenda** (`src/agenda.rs`) : pour `GET /api/agenda?from=AAAA-MM-JJ&days=n` (7 par défaut,
+  **62** au plus) et la page « Calendrier ». Les événements à l'heure, dans le fuseau de la
+  maison (`AAAA-MM-JJTHH:MM` ; à la journée `AAAA-MM-JJ`, fin exclue), **1500** au plus
+  (`more`). Répétitions suivies : `FREQ` `DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` avec `INTERVAL`,
+  `COUNT`, `UNTIL`, `BYDAY` (rangé ou non), `BYMONTHDAY`, `BYMONTH`, `WKST` ; `EXDATE` ; les
+  occurrences déplacées ou annulées par `RECURRENCE-ID` (même `UID`). Une autre règle
+  (`BYSETPOS`…) : l'événement compte une fois (`unrepeated`). 12 000 pas de répétition au plus.
+- **Tests** : `src/holidays.rs` (Pâques, jours de l'année, Alsace-Moselle), `src/ics.rs`
+  (calendrier scolaire réel, heures et fuseaux, durées, répétition annuelle, règle non suivie,
+  événement annulé, alarme imbriquée, ligne repliée, fichier quelconque), `src/lib.rs` (options,
+  chemins hors du dossier `data`, genre du jour, jour calme), `src/upcoming.rs` (mois à venir,
+  événement commencé, répétition, borne de 200, fichier illisible, lecture dans `data`),
+  `src/agenda.rs` (règles hebdomadaires et mensuelles, exceptions, occurrences déplacées,
+  fuseaux, bornes), `src/online.rs` (serveur local : réponse, redirection, refus, écriture).
+
 ## `engie` : compte ENGIE Belgique (`crates/moli-engie`)
 
 - **Couvre** : un compte client ENGIE Belgique : prix du contrat, pics du tarif capacitaire,
@@ -1907,6 +2349,32 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
 - **Tests** : `src/auth.rs` (page PKCE, adresse collée vérifiée par son `state`, réponses du jeton),
   `src/model.rs` (fixtures fictives de `integrations/engie/fixtures/`), `src/lib.rs` (heures de
   départ, jours et mois dans le fuseau du compte).
+
+## `navimow` : tondeuses robots Segway Navimow, par le cloud (`crates/moli-navimow`)
+
+- **Couvre** : les tondeuses du compte, leur état (`vehicleState` : tond, à la base, en pause, retour,
+  soulevée…) et leur batterie ; cinq ordres (tondre, arrêter, pause, reprendre, retour à la base),
+  en commande de machine (`control`).
+- **Protocole** : l'API Smart Home que Segway ouvre à son intégration Home Assistant officielle,
+  relue toutes les 30 s (`poll_secs`) et 4 s après un ordre. Connexion depuis Système → Compte
+  Navimow (le mot de passe reste chez Navimow), session et jeton de renouvellement dans le coffre.
+- **Configuration** et détails : `integrations/navimow/README.md`.
+
+## `victron` : Victron Energy, par le MQTT local d'un GX (`crates/moli-victron`)
+
+- **Couvre** : un appareil par service du GX (Cerbo GX, Venus OS) : batterie, régulateur
+  solaire, onduleur-chargeur, borne EVCS, compteur réseau, onduleur PV, système, réglages ESS.
+- **Protocole** : le broker MQTT du GX (« MQTT on LAN »), `N/<portail>/…` en lecture,
+  keepalive toutes les 30 s, écritures sur `W/…` relues une par une. Le GX qui revient après
+  une coupure rend ses appareils disponibles.
+- **Écritures** (toutes `control` : l'ordre d'un agent attend un humain ; le tableau de bord et
+  un automatisme validé écrivent tout de suite ; `[[guard.code_each_time]]` pour le code à chaque
+  fois) : borne (charge autorisée, mode, courant 6 à 32 A par ampère, jamais au-dessus de son
+  `MaxCurrent`) ; charge minimale de l'ESS (10 à 100 %, par 5). Mode de l'onduleur en lecture
+  seule. Jamais une protection.
+- **Réseau** : MQTT en clair, sans mot de passe ni TLS ; instances numériques, 64 appareils au
+  plus ; `portal_id` en lettres et chiffres.
+- **Configuration** et détails : `integrations/victron/README.md`.
 
 ## `vicare` : pompes à chaleur et chaudières Viessmann (`crates/moli-vicare`)
 
@@ -1972,7 +2440,9 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
 - **Couvre** : le nœud (processeur, mémoire, disque système, durée d'allumage, mises à jour en attente, version), un
   appareil par conteneur et machine virtuelle (en marche, processeur, mémoire, disque des conteneurs), par stockage
   actif (occupation, libre), la dernière sauvegarde (`vzdump` : résultat, heure, durée, âge de la dernière réussie) et
-  un par disque (SMART, vie restante). Chaque partie qui peut aller mal porte `problem` (sens `alert`) et `detail`.
+  un par disque (SMART, vie restante). Chaque partie qui peut aller mal porte `problem` (sens `alert`) et `detail` :
+  ce qui ne va pas, sinon une courte phrase sur son état (« en marche depuis 3 j · mémoire 35 % · disque 41 % »,
+  « réussie il y a 3 h · 10 min »), pour la page « Parc ».
 - **Protocole** : l'API REST de Proxmox, HTTPS (8006), certificat **épinglé au premier contact** (`PinnedHttps`,
   empreinte sous `cert`) ; `GET` seulement, en-tête `PVEAPIToken` : ni session ni mot de passe, rien dans une adresse.
 - **Configuration** : `host`, `token_id` (`utilisateur@royaume!nom`), `port` (8006), `node` (défaut : le seul nœud),
@@ -1988,10 +2458,118 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
   virtuelles, cluster et pannes non éprouvés. Pas encore : température, ordres. Détail : `integrations/proxmox/README.md`.
 - **Tests** : `src/model.rs` (fixtures de `integrations/proxmox/fixtures/`) ; `src/tests.rs` (faux Proxmox en TLS :
   publication, jeton dans l'en-tête seulement, certificat épinglé, invité arrêté qui devrait tourner, jeton refusé).
+## `tesla` : la voiture (`crates/moli-tesla`)
+
+- **Couvre** : la voiture Tesla de la maison, un appareil par véhicule du compte, par
+  l'API officielle (celle que l'appli officielle utilise) : batterie, autonomie, recharge,
+  puissance, prises, portes, mode vigie, températures. En **lecture seule** : les
+  voitures récentes refusent toute commande non signée (Vehicle Command Protocol —
+  essayé pour de vrai le 16 décembre 2026 sur une Model Y : verrou, vigie, charge
+  refusés) ; les commandes signées arriveront dans une version prochaine, et toute
+  écriture essuyée est refusée net.
+- **Protocole** : HTTPS Fleet API régionale — `fleet-api.prd.eu.vn.cloud.tesla.com`
+  (Europe, défaut), `fleet-api.prd.na.vn.cloud.tesla.com` (Amérique du Nord, Asie),
+  `api.tesla.cn` (Chine) —
+  `GET /api/1/vehicles`, `GET /api/1/vehicles/{id}/vehicle_data` — devant le point
+  de jeton `auth.tesla.com`
+  (`/oauth2/v3/token`, OAuth PKCE avec l'application personnelle de la maison ; l'échange
+  de code porte l'`audience` de la Fleet API régionale). Avant tout appel, l'application
+  doit être enregistrée dans la région (`POST /api/1/partner_accounts` avec un jeton
+  `client_credentials` : idempotent, le pilote le fait à chaque connexion). La lecture
+  complète (`vehicle_data`) n'est demandée que pendant la recharge effective
+  (`poll_charging_s`, 5 min) ; une voiture branchée sans charge est au repos
+  (`poll_idle_s`, 10 min) et endormie (`poll_asleep_s`, 1 h) : seules les sondes bon
+  marché `/vehicles` (état réveil/sommeil) continuent à ces périodes. Les défauts
+  sont dimensionnés pour tenir dans le crédit mensuel de 10 $ de la Fleet API à
+  usage personnel (≈ 80 requêtes de données/jour, bien en dessous du plafond
+  qui déclenche `EXCEEDED_LIMIT`). Un 408 par
+  véhicule ne casse pas la session : la voiture est marquée endormie, les autres sont
+  servies. Les hôtes `api_host`/`auth_host` sont une liste fermée (adresses officielles
+  Tesla), refusée au chargement : un fichier copié ne peut pas rediriger le secret du
+  client et le jeton de rafraîchissement vers un tiers. Si Tesla rate-limit (429), Moli respecte le
+  `Retry-After` demandé.
+- **Connexion** : une fois, depuis le tableau de bord, réservée au propriétaire
+  (routes `humain` : origine UI + rôle propriétaire + code frais dans la
+  demande) : le pilote affiche l'adresse de la page de connexion de Tesla ; on
+  s'y connecte, puis on colle l'adresse de la dernière page (elle porte le
+  `code=` et le `state` qui la lie à la page affichée — un code d'une page
+  ancienne est refusé). Les points `sign_in_url`/`sign_in`/`sign_out` sont
+  internes (ni lecture ni écriture par la maison ni les agents) : la valeur
+  collée est délivrée au pilote en commande masquée, jamais journalisée ni
+  proposée en approbation. La déconnexion (action « Déconnexion », code
+  requis) efface le jeton de rafraîchissement du coffre et ramène le pilote à
+  l'attente avec une page fraîche. Le jeton de
+  rafraîchissement reçu est à usage unique et tourne à chaque échange : le dernier vit au
+  coffre chiffré (`refresh_token`), jamais dans un fichier ; il expire après trois mois
+  (reconnecter le compte, pareille opération). Le client public partagé de Tesla
+  ayant été retiré (2026), une application personnelle (developer.tesla.com) est
+  obligatoire : permissions `openid`, `offline_access`, `user_data`,
+  `vehicle_device_data` ; secrets `client_id` et `client_secret`
+  (tous deux obligatoires : l'enregistrement de l'application dans la région utilise un
+  jeton `client_credentials`) au coffre chiffré, jamais dans un fichier.
+  Sans `client_id`, le pilote se gare avec l'invitation à les déposer ;
+  `redirect_uri` (option du pilote, obligatoire) doit être l'URI de redirection
+  enregistrée sur l'application ; `partner_domain` (option du pilote, défaut : l'hôte
+  de `redirect_uri`) doit être le domaine racine des origines autorisées de
+  l'application, où la clé publique EC P-256 (PEM) doit être hébergée de façon
+  permanente (`https://domaine/.well-known/appspecific/com.tesla.3p.public-key.pem`) ;
+  sans cette clé accessible, l'activation régionale échoue (424).
+- **Plafond de facturation** : l'API est facturée à l'usage (plafond par
+  défaut : 0 $). Quand le compte dépasse son contingent, Tesla le désactive :
+  chaque appel répond `403 account disabled: EXCEEDED_LIMIT`, jusqu'à ce que le
+  plafond soit relevé (developer.tesla.com) ou que le cycle de facturation
+  recommence. Moli le marque « plafond atteint » sur l'état du compte et
+  espace ses tentatives à 6 h ; le pilote reprend tout seul à la réactivation.
+- **Points** (normalisés en SI, tous en lecture seule) : `soc` (%), `range` (km),
+  `charging`, `charge_power` (W), `plugged_in`, `doors_locked` (sémantique verrou :
+  vrai = verrouillé — la garde retiendra les ordres d'ouverture quand les commandes
+  signées arriveront), `sentry`, `awake`,
+  `inside_temp` / `outside_temp` (°C). Unités à l'entrée : tous les `*_range` de l'API
+  (dont `battery_range`) sont **toujours en miles, quel que soit le réglage
+  GUI de la voiture** — le pilote les convertit systématiquement en km (pas de
+  lecture de `gui_range_units`) ; les températures suivent `gui_settings`
+  (°F→°C quand la voiture est réglée en impérial).
+- **Vie privée** : rien ne quitte la maison pour un tiers ; seul le compte Tesla de la
+  personne est interrogé, avec ses permissions.
 
 ## `profile` : profils déclaratifs (`crates/moli-profile`)
 
 Un seul pilote générique pour tout appareil HTTP décrit en TOML. Voir [profils.md](profils.md).
+
+## `vehicles` : voitures, boîtier OBD-II et Torque Pro (`crates/moli-vehicles`)
+
+Torque Pro (Android : téléphone ou autoradio) lit la voiture par un boîtier ELM327 et envoie ses
+relevés par « Upload to web server » : une requête par intervalle,
+`/api/torque/<jeton>?session=…&kd=52&kc=1850&kff1006=…`, à laquelle Moli répond `OK!` (sinon
+Torque garde les données et recommence). Le jeton est celui du véhicule ; la configuration
+n'en garde que le SHA-256. C'est la seule route qu'un appelant de dehors atteint sans
+Cloudflare Access (`Via::Vehicle`, `caller.rs`), comme les rapports des téléphones.
+
+- **Clés** : `k` + le PID OBD-II du mode 01 en hexadécimal sans zéro de tête (`kd` vitesse,
+  `kc` régime, `k5` liquide), `kff…` pour ce que Torque calcule (GPS `kff1006`/`kff1005`,
+  tension du boîtier `kff1238`). Les clés connues deviennent des points nommés (`speed`,
+  `latitude`…), les autres `pid_<clé>`, avec le nom et l'unité que Torque envoie au début de
+  chaque session (`userFullName…`, `userUnit…`), 60 au plus.
+- **Compteur** : `odometer` = relevé d'une personne (`odometer_set`, ou les km d'un entretien)
+  + distance comptée depuis : PID 01 31 (distance depuis l'effacement des codes, du
+  calculateur) s'il est journalisé, sinon vitesse × temps (trous de plus de 15 s ignorés).
+  PID 01 A6 (compteur du calculateur, voitures récentes) l'emporte s'il existe.
+- **Voyant et codes** : `mil` vient d'un PID perso `0101` (`mil_key`, octet A : bit 7 =
+  voyant, bits 0-6 = nombre de codes) ou des codes reçus. Torque n'envoie jamais les codes
+  défaut : une appli compagnon peut les ajouter au même envoi (`dtc=P0401,P2002`, vide =
+  effacés).
+- **Carnet** : `[[driver.options.vehicle.maintenance]]` (`id`, `name`, `every_km`,
+  `every_months`) ; `maintenance_done` (texte : `vidange`, `vidange 123456` ou JSON avec
+  `item`, `km`, `date`, `note`) ajoute une ligne à `data/vehicles.json` (sauvegardé). Points
+  `<id>_km_left`, `<id>_days_left`, `<id>_due` ; `alert` (sémantique `alert`) + `detail`
+  quand le voyant est allumé ou qu'un entretien est dû. `GET /api/vehicles` rend le carnet.
+- **En route** : `driving` vrai à chaque envoi, faux après 2 min sans envoi.
+- **Écran de la voiture** : la voiture est une entité à part. Avec son jeton, elle lit ses propres
+  points et, de la maison, seulement ce que `[[driver.options.vehicle.share]]` liste (`id`, `point`) ;
+  elle ne lance que les ordres de `[[driver.options.vehicle.action]]` (`id`, `name`, `point`,
+  `value`), qui passent par la garde comme le tableau de bord sans code. Routes : `api.md`.
+- **Vie privée** : la position est un point comme un autre, gardée dans l'historique de la
+  maison (`history_days`) et nulle part ailleurs.
 
 ## Tests : où et comment
 
@@ -2040,6 +2618,7 @@ ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `
 | `tapo` | `moli-tapo` | HTTP 80 + KLAP v2 | oui : tout | pas encore (cible : Tapo L530) |
 | `lifx` | `moli-lifx` | UDP 56700 (protocole LAN), diffusion | oui : marche, luminosité, température, couleur (selon le modèle) | LIFX White et Mini W (micrologiciel 3.90) : lecture et ordres ; couleur et température non testées |
 | `govee` | `moli-govee` | UDP 4001/4002/4003 (API locale Govee), multidiffusion | oui : marche, luminosité, couleur, température | pas encore (aucune lumière Govee disponible) |
+| `wled` | `moli-wled` | API JSON de WLED, HTTP 80 | oui : marche, luminosité, couleur, effet | WLED 16.0.1 sur ESP8266 : lecture et ordres |
 | `shelly` | `moli-shelly` | WebSocket local 80 (JSON-RPC Gen2), notifications poussées, digest SHA-256 | oui : sorties (`on`) | Pro 4PM, Pro 3EM (une phase câblée) : lecture identique à HA au Wh près ; ordre sur une sortie : pas encore |
 | `igd` | `moli-igd` | UPnP IGD (SSDP + SOAP) | non | Livebox |
 | `freebox` | `moli-freebox` | API Freebox OS : HTTP 80 (`api_version`) puis HTTPS 443, autorités de Free | non | Freebox Server v7 (Delta) |
@@ -2048,6 +2627,7 @@ ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `
 | `presence` | `moli-presence` | UDP + table ARP de l'hôte | non | téléphones sur le Wi-Fi |
 | `esphome` | `moli-esphome` | API native ESPHome, TCP 6053, Noise écrite à la main | oui : volume, sourdine, `say`, interrupteurs | pas encore (cible : satellite ESP32-S3) |
 | `phones` | `moli-phones` | rapports HTTP de l'appli (jeton) | `notify` (notification) | iPhone (appli Moli) |
+| `vehicles` | `moli-vehicles` | envoi web de Torque Pro (jeton dans l'adresse) | compteur, carnet d'entretien | Torque Pro sur Android + ELM327 : envois simulés dans les tests, essai réel à faire |
 | `telegram` | `moli-telegram` | HTTPS, API des bots | `notify` (message) | oui (API des bots) |
 | `pushover` | `moli-pushover` | HTTPS, API Pushover | `push` (notification) | faux serveur ; compte réel à confirmer |
 | `solarman` | `moli-solarman` | V5 ou Modbus TCP sur TCP 8899, lecture seule | non | micro-onduleurs Deye 2 et 4 entrées ; Solis S6-GR1P (Modbus TCP) ; **pas encore** : TSUN TITAN et GEN4, ZCS Azzurro 1PH TL-V3 et HYD-ZSS-HP |
@@ -2057,6 +2637,7 @@ ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `
 | `proxmox` | `moli-proxmox` | HTTPS (8006), certificat épinglé, API REST, jeton `PVEAuditor` | non (lecture seule) | Proxmox VE 9.2, un nœud, LXC ; machines virtuelles et cluster pas encore |
 | `kasa` | `moli-kasa` | JSON sur TCP 9999, XOR, local | relais, voyant | HS110(EU) matériel 1.0 (lecture, relais, voyant) ; matériel 2 : pas encore |
 | `profile` | `moli-profile` | HTTP/HTTPS GET, Meross signé | oui si le profil déclare `[[write]]` (Daikin, relais des prises Meross) | Daikin BRP069 (lecture), Meross EM06, Open-Meteo, Tempo, iopool EcO ; prises Meross MSS110, MSS210, MSS310 et multiprises : **pas essayées** (voir [profils.md](profils.md#les-profils-du-catalogue)) |
+| `tesla` | `moli-tesla` | HTTPS, API officielle (OAuth PKCE) | non (lecture seule ; commandes signées à venir) | Model Y (lectures en direct depuis décembre 2026 ; commandes non signées refusées par la voiture) |
 | `helpers` | `moli-helpers` | aucun (valeurs gardées par Moli) | oui | sans objet |
 | `lumieres` (interne) | `moli-lights` | aucun (lit et commande d'autres appareils via le hub) | oui | ampoules Hue derrière un relais |
 
@@ -2065,8 +2646,9 @@ ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `
 `moli-matter` contrôle les appareils Matter sur le réseau IP, directement ou derrière
 un pont. Les capacités annoncées activent OnOff, variation/couleur (une luminosité à 0 %
 éteint la lampe au lieu de la ramener à son niveau minimal), stores de levage,
-thermostats et serrures sous garde ; température, humidité, occupation, contact et
-fuite restent en lecture seule. Reachable conditionne les endpoints pontés.
+thermostats et serrures sous garde ; température, humidité, occupation, contact,
+fuite et mesure électrique (puissance, tension, courant, index d'énergie en kWh des
+clusters `0090`/`0091`) restent en lecture seule. Reachable conditionne les endpoints pontés.
 Le tissu utilise le coffre chiffré et des racines d'attestation explicites.
 L'appairage humain passe par la CLI, sur le réseau IP (multi-admin) ; aucun
 provisionnement BLE/Thread n'est compilé, et un appareil Thread se commissionne

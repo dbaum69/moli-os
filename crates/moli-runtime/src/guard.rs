@@ -25,6 +25,9 @@ pub struct GuardPolicy {
     /// Devices where the same goes, whatever their room (a plug feeding the
     /// internet box). Ids, as in `z2m:0x…`.
     pub protected_devices: Vec<String>,
+    /// Values (`<device>/<key>`) only a person with the code writes, whatever
+    /// the room: the outlet a computer is plugged in, a freezer's.
+    pub protected_points: Vec<String>,
     pub quiet_hours: Option<QuietHours>,
     /// Treat devices with no room at all as protected (nobody can tell
     /// where they are, so nobody should act on them unattended).
@@ -41,6 +44,18 @@ pub struct GuardPolicy {
     /// (a control, a protected device): arming the alarm by voice. Protected
     /// rooms and quiet hours still apply; written by a person, in the file.
     pub agents_may: Vec<PointValues>,
+    /// A light switched on or off by voice, from a physical satellite, is
+    /// judged as the household's at its dashboard, not as an agent's: quiet
+    /// hours no longer hold it. Protected rooms and devices, devices without
+    /// a room (`protect_unassigned`), `dashboard = "pin"` and the code each
+    /// time keep holding it. Off by default; written by a person, in the file.
+    pub voice_lights: bool,
+    /// Cameras whose image an automation may attach to a message although
+    /// they are in a protected room or a protected device (a camera filming
+    /// the drive from the garage). Ids, written by a person, in the file:
+    /// no surface adds one. Only for `notify`: snapshots for agents, the
+    /// dashboard and the TV keep their own rules.
+    pub notify_images: Vec<String>,
 }
 
 /// Orders on a point: the point, and the values concerned (none listed:
@@ -154,10 +169,14 @@ pub struct GuardStatus {
     /// Protected devices the hub does not know: same silence.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unmatched_protected_devices: Vec<String>,
+    pub protected_points: Vec<String>,
     pub protect_unassigned: bool,
     pub dashboard: Dashboard,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_hours: Option<QuietStatus>,
+    /// `voice_lights`: shown only when a person turned it on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub voice_lights: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -173,7 +192,8 @@ pub struct QuietStatus {
 /// spaces, and accents (typed or not, in whatever Unicode form): « Petite
 /// chambre » is « petite  chambre », « Chambre a coucher » is « Chambre à
 /// coucher ». Erring towards a match only ever protects more.
-pub(crate) fn same_room(a: &str, b: &str) -> bool {
+#[must_use]
+pub fn same_room(a: &str, b: &str) -> bool {
     // Decompose, then drop the accents: « Chambre a coucher » typed without
     // its accent is still « Chambre à coucher ».
     let norm = |s: &str| {
@@ -200,6 +220,19 @@ impl QuietHours {
             std::cmp::Ordering::Less => self.from <= local && local < self.to,
             std::cmp::Ordering::Greater => local >= self.from || local < self.to,
         }
+    }
+
+    /// The window, as the house reads it (`22:00 → 07:00`), when `now`
+    /// is inside it for a device in `rooms`.
+    #[must_use]
+    pub fn now_for(&self, rooms: &[&str], now: Timestamp) -> Option<String> {
+        (self.covers(rooms) && self.contains(now)).then(|| {
+            format!(
+                "{} → {}",
+                self.from.strftime("%H:%M"),
+                self.to.strftime("%H:%M")
+            )
+        })
     }
 
     fn covers(&self, rooms: &[&str]) -> bool {
@@ -283,6 +316,12 @@ impl GuardPolicy {
             .map(String::as_str)
     }
 
+    /// Whether `point` (`<device>/<key>`) is one only a person writes.
+    #[must_use]
+    pub fn protects_point(&self, point: &str) -> bool {
+        self.protected_points.iter().any(|p| p.trim() == point)
+    }
+
     #[must_use]
     pub fn status(&self, now: Timestamp) -> GuardStatus {
         GuardStatus {
@@ -290,6 +329,7 @@ impl GuardPolicy {
             unmatched_protected_rooms: Vec::new(),
             protected_devices: self.protected_devices.clone(),
             unmatched_protected_devices: Vec::new(),
+            protected_points: self.protected_points.clone(),
             protect_unassigned: self.protect_unassigned,
             dashboard: self.dashboard,
             quiet_hours: self.quiet_hours.as_ref().map(|q| QuietStatus {
@@ -299,6 +339,7 @@ impl GuardPolicy {
                 rooms: q.rooms.clone(),
                 active: q.contains(now),
             }),
+            voice_lights: self.voice_lights,
         }
     }
 }
@@ -343,11 +384,14 @@ mod tests {
         GuardPolicy {
             protected_rooms: vec!["Chambre à coucher".into(), "Petite chambre".into()],
             protected_devices: vec![],
+            protected_points: Vec::new(),
             quiet_hours: Some(QuietHours::parse("21:00", "07:30", "Europe/Paris", vec![]).unwrap()),
             protect_unassigned: false,
             dashboard: Dashboard::Trusted,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         }
     }
 
@@ -401,11 +445,14 @@ mod tests {
         let pin = GuardPolicy {
             protected_rooms: vec![],
             protected_devices: vec![],
+            protected_points: vec![],
             quiet_hours: None,
             protect_unassigned: false,
             dashboard: Dashboard::Pin,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         };
         // No protected room, no quiet hours: a script, an agent, the command
         // line and the dashboard without a code still wait for the code.
@@ -498,6 +545,7 @@ mod tests {
         let p = GuardPolicy {
             protected_rooms: vec![],
             protected_devices: vec![],
+            protected_points: Vec::new(),
             quiet_hours: Some(
                 QuietHours::parse("21:00", "07:30", "Europe/Paris", vec!["Salon".into()]).unwrap(),
             ),
@@ -505,6 +553,8 @@ mod tests {
             dashboard: Dashboard::Trusted,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         };
         let night = at("2026-10-02T21:30:00Z");
         assert!(matches!(
@@ -560,6 +610,7 @@ mod tests {
         let quiet_salon = GuardPolicy {
             protected_rooms: vec![],
             protected_devices: vec![],
+            protected_points: Vec::new(),
             quiet_hours: Some(
                 QuietHours::parse("21:00", "07:30", "Europe/Paris", vec!["Salon".into()]).unwrap(),
             ),
@@ -567,6 +618,8 @@ mod tests {
             dashboard: Dashboard::Trusted,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         };
         assert!(quiet_salon.room_change_needs_human(&["salon"]).is_some());
         assert!(quiet_salon.room_change_needs_human(&["Grenier"]).is_none());
@@ -577,11 +630,14 @@ mod tests {
         let p = GuardPolicy {
             protected_rooms: vec![],
             protected_devices: vec![],
+            protected_points: Vec::new(),
             quiet_hours: Some(QuietHours::parse("00:00", "00:00", "Europe/Paris", vec![]).unwrap()),
             protect_unassigned: false,
             dashboard: Dashboard::Trusted,
             code_each_time: vec![],
             agents_may: vec![],
+            voice_lights: false,
+            notify_images: Vec::new(),
         };
         assert!(matches!(
             p.check(&[], Origin::Mcp, at("2026-10-03T12:00:00Z")),
