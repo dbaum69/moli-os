@@ -4,7 +4,7 @@
 import { orderError } from './errors.js';
 import { hub, connect, login, decide, refreshSession } from '../../lib/hub.svelte.js';
 import { t, locale } from '../../lib/i18n.svelte.js';
-import { canWrite, enumChoice, powerPoint, knownDeviceKind, positionPoint, coverOrder, isValve, impulsePoints, alarmPoint, isHeatSource } from './capabilities.js';
+import { canWrite, enumChoice, powerPoint, knownDeviceKind, positionPoint, coverOrder, isValve, isZigbeeClimate, impulsePoints, alarmPoint, isHeatSource } from './capabilities.js';
 import { coverPositionTarget } from './cover-controls.js';
 
 export { hub };
@@ -64,6 +64,21 @@ export async function reloadLayout() {
     if (res.ok) home.config = await res.json();
   } catch {
     /* keep the layout known */
+  }
+}
+
+/** A card put on the Accueil (`on`) or taken off it, by a person (#343):
+ *  home.json `home` rewritten by the server, the layout read again. */
+export async function placeCard(name, on) {
+  try {
+    const res = await fetch(`/api/home/cards/${encodeURIComponent(name)}`, { method: on ? 'POST' : 'DELETE' });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error ?? res.statusText);
+    await reloadLayout();
+    return true;
+  } catch (err) {
+    note(err.message, 'warn');
+    return false;
   }
 }
 
@@ -154,6 +169,13 @@ export function plantNeeds(d) {
 }
 export const leak = (id) => value(id, 'water_leak') === true || value(id, 'watersensor_state') === 'alarm';
 
+/** Smoke and water, from any sensor that knows it: said on every Accueil. */
+export const dangers = () =>
+  Object.values(hub.devices).flatMap((d) => [
+    ...(value(d.id, 'smoke') === true ? [{ tone: 'alert', icon: 'fire', text: t('maison.accueil.fumee', { name: nameOf(d.id) }), href: '#/pieces' }] : []),
+    ...(leak(d.id) ? [{ tone: 'alert', icon: 'water', text: t('maison.accueil.fuite', { name: nameOf(d.id) }), href: '#/pieces' }] : []),
+  ]);
+
 /** Someone is there: any point the server reads as presence (`occupancy`,
  *  `presence` of a mmWave radar, `motion`), whatever its key, or Tuya's `pir`. */
 export const motion = (id) =>
@@ -162,7 +184,8 @@ export const motion = (id) =>
 
 /** A sensor's battery (not a phone's: it charges). */
 export function lowBattery(id) {
-  if (device(id)?.points.some((p) => p.key === 'charging')) return false;
+  // A phone, or the person who carries it, is charged every day: not a cell to change.
+  if (device(id)?.points.some((p) => p.key === 'charging' || p.key === 'latitude')) return false;
   if (value(id, 'battery_low') === true || value(id, 'battery_state') === 'low') return true;
   const pct = value(id, 'battery_percentage') ?? value(id, 'battery');
   return typeof pct === 'number' && pct <= 15;
@@ -346,7 +369,7 @@ export function deviceKind(d) {
   if (isHeatSource(d)) return 'source';
   // A heat pump, or a heating circuit (the three set points a thermostat or a valve never has together).
   if (has(d, 'compressor_active') || (has(d, 'mode', true) && has(d, 'comfort_temperature') && has(d, 'reduced_temperature'))) return 'heating';
-  if (has(d, 'target_temperature') || (has(d, 'heat_setpoint') && has(d, 'cool_setpoint')) || isValve(d)) return 'climate';
+  if (has(d, 'target_temperature') || (has(d, 'heat_setpoint') && has(d, 'cool_setpoint')) || isValve(d) || isZigbeeClimate(d)) return 'climate';
   if (has(d, 'playing') && has(d, 'volume')) return 'speaker';
   if (positionPoint(d) || coverOrder(d) || has(d, 'percent_control'))
     return 'cover';
@@ -515,6 +538,16 @@ export function toggle(id, label, point = null) {
   const current = value(id, key);
   const next = typeof current === 'string' ? (truthy(current) ? 'OFF' : 'ON') : !truthy(current);
   return act(`${id}/${key}`, next, label ?? nameOf(id));
+}
+
+/** Several lights on or off in one gesture: those that answer and are not there yet. */
+export function switchAll(ids, on, label) {
+  for (const id of ids) {
+    const d = device(id);
+    const key = powerKey(d);
+    if (!key || !canWrite(d, key) || !reachable(id) || isOn(id) === on) continue;
+    act(`${id}/${key}`, typeof value(id, key) === 'string' ? (on ? 'ON' : 'OFF') : on, label);
+  }
 }
 
 /** « C'est moi » : opens a human session with the code, then lets the

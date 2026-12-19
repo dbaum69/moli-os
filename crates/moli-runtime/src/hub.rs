@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use moli_core::{
     Action, ApprovalRequest, Decision, Device, DeviceId, DriverStatus, Event, InstanceId,
-    JournalEntry, Kind, Label, Origin, Outcome, PointId, PointSpec, Sample, Semantic, Value,
-    ValueError, now_ms, validate,
+    JournalEntry, Kind, Label, MatterAdminOperation, Origin, Outcome, PointId, PointSpec, Sample,
+    Semantic, Value, ValueError, now_ms, validate,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -19,6 +19,7 @@ use crate::device_cache::{self, CachedDevice};
 use crate::driver::CommandRequest;
 use crate::guard::{GuardPolicy, GuardStatus, Verdict};
 use crate::journal_log::JournalLog;
+use crate::matter_admin::RemovedFabric;
 use crate::secrets::{self, MasterKey, SecretStore};
 use crate::state_cache::{self, States};
 use crate::{Stats, labels};
@@ -542,6 +543,12 @@ struct Model {
     /// Drivers that pair new devices on request, held weakly: a stopped
     /// driver drops its own and disappears from here.
     pairings: Vec<(InstanceId, std::sync::Weak<dyn crate::pairing::Pairing>)>,
+    /// Drivers that administer their devices on request, held weakly like
+    /// [`Self::pairings`].
+    matter_admins: Vec<(
+        InstanceId,
+        std::sync::Weak<dyn crate::matter_admin::MatterAdmin>,
+    )>,
 }
 
 #[derive(Debug)]
@@ -993,6 +1000,117 @@ impl Hub {
             started,
         );
         result
+    }
+
+    /// [`Hub::command`] for credentials a person hands over once (an OAuth
+    /// sign-in code). The value reaches the driver but is journaled as
+    /// `Value::Null`: it must never appear in the journal, `get_journal`, or
+    /// the approvals list. The calling surface verified the caller (owner,
+    /// fresh PIN), so the guard and the approval queue do not see this order.
+    pub async fn command_redacted(
+        &self,
+        point: &PointId,
+        value: Value,
+        origin: Origin,
+        actor: Option<String>,
+    ) -> Result<(), CommandError> {
+        let started = Instant::now();
+        let oversized = point.as_str().len() > MAX_POINT
+            || matches!(&value, Value::Text(t) if t.chars().count() > moli_core::MAX_TEXT);
+        if oversized {
+            let short: String = point.as_str().chars().take(MAX_POINT).collect();
+            let error = CommandError::Invalid(ValueError::TooLong);
+            self.record(
+                origin,
+                actor,
+                Action::Command {
+                    point: PointId::from(short),
+                    value: Value::Null,
+                },
+                Outcome::Err(error.to_string()),
+                started,
+            );
+            return Err(error);
+        }
+        let prepared = match self.prepare_redacted(point, &value) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.record(
+                    origin,
+                    actor,
+                    Action::Command {
+                        point: point.clone(),
+                        value: Value::Null,
+                    },
+                    Outcome::Err(e.to_string()),
+                    started,
+                );
+                return Err(e);
+            }
+        };
+        let result = self.send(prepared, origin).await;
+        let outcome = match &result {
+            Ok(()) => Outcome::Ok,
+            Err(e) => Outcome::Err(e.to_string()),
+        };
+        self.record(
+            origin,
+            actor,
+            Action::Command {
+                point: point.clone(),
+                value: Value::Null,
+            },
+            outcome,
+            started,
+        );
+        result
+    }
+
+    /// [`prepare`] without the read-only refusal (the surface verified the
+    /// caller) and never followed: a one-shot credential must not be resent.
+    /// Redacted commands only target internal credential points — text kind,
+    /// config semantic, and neither readable nor writable through the normal
+    /// surfaces. Anything else is refused, so a redacted order can never
+    /// write a live point of a driver the caller is not talking to.
+    fn prepare_redacted(&self, point: &PointId, value: &Value) -> Result<Prepared, CommandError> {
+        let (device_id, key) = point.split().ok_or(CommandError::UnknownPoint)?;
+        let (device, key, kind, commands, inside) = {
+            let model = self.read();
+            let device = model
+                .devices
+                .get(&device_id)
+                .ok_or(CommandError::UnknownPoint)?;
+            let spec = device.point(key).ok_or(CommandError::UnknownPoint)?;
+            if !matches!(spec.kind, Kind::Text)
+                || !matches!(spec.semantic, Semantic::Config)
+                || spec.access.read
+                || spec.access.write
+            {
+                return Err(CommandError::ReadOnly);
+            }
+            let slot = model
+                .drivers
+                .get(&device.instance)
+                .ok_or(CommandError::DriverUnavailable)?;
+            (
+                Arc::clone(device),
+                spec.key.clone(),
+                spec.kind.clone(),
+                slot.commands.clone(),
+                slot.inside,
+            )
+        };
+        let value = validate(&kind, value)?;
+        Ok(Prepared {
+            point: point.clone(),
+            device,
+            key,
+            value,
+            commands,
+            inside,
+            confirm: false,
+            attachment: None,
+        })
     }
 
     /// What the guard would say, now, about an order on this point from this
@@ -1759,6 +1877,32 @@ impl Hub {
                 driver_kind: driver_kind.to_owned(),
                 enabled,
                 read_only,
+            },
+            outcome,
+            Instant::now(),
+        );
+    }
+
+    /// Journals a Matter administration gesture without retaining any code,
+    /// pairing data, or fabric key.
+    pub fn record_matter_admin(
+        &self,
+        node_id: u64,
+        operation: MatterAdminOperation,
+        fabric_index: Option<u8>,
+        fabric: Option<RemovedFabric>,
+        actor: Option<String>,
+        outcome: Outcome,
+    ) {
+        self.record(
+            Origin::Ui,
+            actor,
+            Action::MatterAdmin {
+                node_id: node_id.to_string(),
+                operation,
+                fabric_index,
+                fabric_id: fabric.map(|fabric| format!("0x{:016X}", fabric.fabric_id)),
+                vendor_id: fabric.map(|fabric| fabric.vendor_id),
             },
             outcome,
             Instant::now(),
@@ -3273,6 +3417,38 @@ impl Hub {
     ) -> Option<(InstanceId, Arc<dyn crate::pairing::Pairing>)> {
         let model = self.read();
         model.pairings.iter().find_map(|(id, held)| {
+            let running = model.drivers.get(id)?;
+            if running.kind != kind || instance.is_some_and(|wanted| wanted != id) {
+                return None;
+            }
+            Some((id.clone(), held.upgrade()?))
+        })
+    }
+
+    pub(crate) fn provide_matter_admin(
+        &self,
+        instance: &InstanceId,
+        admin: &Arc<dyn crate::matter_admin::MatterAdmin>,
+    ) {
+        let mut model = self.write();
+        model
+            .matter_admins
+            .retain(|(id, held)| id != instance && held.strong_count() > 0);
+        model
+            .matter_admins
+            .push((instance.clone(), Arc::downgrade(admin)));
+    }
+
+    /// A running driver of `kind` that administers its devices: the one of
+    /// `instance` when given, otherwise the first one running.
+    #[must_use]
+    pub fn matter_admin(
+        &self,
+        kind: &str,
+        instance: Option<&InstanceId>,
+    ) -> Option<(InstanceId, Arc<dyn crate::matter_admin::MatterAdmin>)> {
+        let model = self.read();
+        model.matter_admins.iter().find_map(|(id, held)| {
             let running = model.drivers.get(id)?;
             if running.kind != kind || instance.is_some_and(|wanted| wanted != id) {
                 return None;

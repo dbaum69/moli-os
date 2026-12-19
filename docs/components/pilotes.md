@@ -76,7 +76,7 @@ Le hub l'appelle quand une surface demande une image : rien n'est récupéré po
 ```toml
 [[driver]]
 id = "enceinte"         # non vide, sans ':' ni '/', unique ; réservés : core, assistant, automations
-kind = "sonos"          # z2m, zwave, rfxcom2mqtt, hue, dirigera, tuya, reolink, sonos, philips, frigate, bambu, tapo, lifx, govee, shelly, igd, synology, proxmox, helpers, calendar, profile
+kind = "sonos"          # z2m, zwave, rfxcom2mqtt, hue, dirigera, tuya, reolink, sonos, philips, frigate, bambu, tapo, lifx, govee, wled, shelly, igd, synology, proxmox, helpers, calendar, profile
 # enabled = false       # désactive l'instance sans la supprimer
 
 [driver.options]        # s'applique au [[driver]] qui précède ; clés inconnues refusées
@@ -1770,6 +1770,33 @@ hosts = ["192.168.1.x"]   # adresses interrogées directement
 - **Tests** : aucun ne touche le réseau. Messages comparés à ceux du manuel, les deux fixtures (construites d'après le manuel, **pas des captures**), réponses incomplètes ou farfelues, identifiants ; table des lumières : publication, 3 relevés manqués, retour, ordre refusé à une lumière muette ou trop ancienne, lumière qui répond non déplacée, lumière muette suivie, adresse reprise, `discovery = false`, plafond ; options, ordres bornés, valeurs publiées. **La boucle UDP elle-même (`run`, `Session`) n'est couverte par aucun test.**
 - **Pièges attendus, à confirmer sur du matériel** : multidiffusion filtrée par certains Wi-Fi (donner `hosts`) ; machine à plusieurs interfaces (le `scan` part par la route par défaut) ; `devStatus` peut-être en retard sur un ordre.
 - **Sources** : manuel de l'API locale de Govee ; lus pour comprendre, sans rien copier : `govee-local-api` et l'intégration `govee_light_local` de Home Assistant (Apache-2.0 toutes deux). Aucune donnée reprise, donc rien dans `NOTICE`.
+
+## `wled` : rubans et lampes WLED (`crates/moli-wled`)
+
+- **Couvre** : marche/arrêt, luminosité, couleur, effet. Une instance = un contrôleur WLED (ESP8266 ou ESP32).
+- **Protocole** : 100 % local, API JSON de WLED en HTTP (80), sans compte ni secret. `GET /json/si` (état et description, 5 s entre deux relevés), `GET /json/eff` (les effets, au démarrage puis quand la version ou leur nombre change), `POST /json/state` (les ordres). Une connexion par échange, pas le websocket de WLED : un ESP8266 en accepte très peu à la fois, et sa page et ses applis s'en servent.
+- **Configuration** :
+
+```toml
+[[driver]]
+id = "wled"
+kind = "wled"
+[driver.options]
+host = "192.168.1.x"
+# port = 80
+# mac = "aa:bb:cc:dd:ee:ff"   # pour le retrouver s'il change d'adresse avant d'avoir été vu
+# poll_secs = 5               # 1 à 3600
+# transition_ms = 700         # fondu des ordres de Moli, 0 à 60000 ; défaut : celui du contrôleur
+```
+
+- **Secrets** : aucun. L'API n'a pas d'authentification : tout appareil du réseau peut piloter la lumière.
+- **Identité** : la MAC (`info.mac`). Comme `shelly`, un contrôleur injoignable est cherché ailleurs sur le réseau par sa MAC et suivi ; un autre WLED à son adresse est refusé.
+- **Points** : `on` ✎, `brightness` ✎ (1-100 %), `color` ✎ (`#rrggbb`, si `leds.lc` dit que les LED ont des couleurs), `effect` ✎ (les noms que le contrôleur annonce, sans les numéros réservés `RSVD` ni les doublons), `rssi`. Couleur et effet lus sont ceux du segment principal.
+- **Ordres** : demandés avec `"v": true`, donc WLED répond l'état obtenu, et c'est **lui** qui est publié ; une version qui ne répond que `success` est relue. Une couleur ou un effet va à **tous** les segments en service. Une couleur arrête l'effet (`Solid`) : la plupart des effets dessinent avec une palette et la cacheraient. Régler la luminosité, la couleur ou l'effet allume la lumière.
+- **Pièges** : `503` quand un autre client occupe son seul tampon JSON (un nouvel essai après 0,2 s). Chaque échange est borné à 2 s : un ordre derrière un relevé muet est répondu dans le temps du hub. **Hors ligne après 3 relevés manqués**, puis nouvel essai chaque minute. Un contrôleur garde le nom « WLED » tant que personne ne le change : `native_name` = « WLED <4 derniers chiffres de la MAC> ».
+- **Pas encore** : préréglages, palettes, vitesse et intensité des effets, canal blanc, un appareil par segment, découverte mDNS.
+- **Tests** : lecture des deux captures réelles anonymisées (`integrations/wled/fixtures/`), effets, ordres, segments ; et le pilote entier à travers le hub face à un faux contrôleur sur `127.0.0.1` : état publié d'après la réponse, changement fait ailleurs, `503`, ancienne version, contrôleur muet puis revenu, autre contrôleur refusé.
+
 ## `igd` : box internet (`crates/moli-igd`)
 
 - **Couvre** : toute passerelle UPnP IGD (Livebox, Freebox…) : connexion, IP publique, durée, débit de ligne. **Lecture seule.**
@@ -2228,7 +2255,8 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
 
 - **Couvre** : le genre du jour (week-end, jours fériés français) et des calendriers iCalendar
   déposés dans le dossier `data`, pour les automatismes qui ne tournent pas pareil un jour calme
-  (annonces plus tard le matin, programme de chauffage…). Rien ne sort de la maison.
+  (annonces plus tard le matin, programme de chauffage…), et la page « Calendrier » du tableau
+  de bord. Rien ne sort de la maison ; un calendrier en ligne est seulement lu.
 - **Jours fériés** (`src/holidays.rs`) : calculés sur place. Les 11 jours fériés nationaux, dont
   le lundi de Pâques, l'Ascension et le lundi de Pentecôte (Pâques par l'algorithme anonyme
   grégorien de Meeus) ; avec `alsace_moselle`, le Vendredi saint et la Saint-Étienne.
@@ -2243,7 +2271,22 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
 - **Configuration** : `alsace_moselle` (`false`), `timezone` (`Europe/Paris`), et des
   `[[driver.options.calendar]]` : `id` (minuscules, chiffres, `_`, `-` ; pas `days`), `name`,
   `file` (chemin relatif au dossier `data`, sans `..` : un fichier hors du dossier est refusé
-  avec les options), `quiet` (`false`).
+  avec les options ; par défaut `calendars/<id>.ics`), `quiet` (`false`), `online` (`false`),
+  `color` (`#rrggbb`, facultative) ; `school_holidays_quiet` (`false`).
+- **Carnet de la famille** (`src/famille.rs`) : `famille.json` du dossier `data`, lu seulement
+  (jamais écrit), relu quand sa date ou sa taille change. Ses événements `quiet` (`day` à `last`
+  inclus) comptent dans `quiet_day` comme ceux d'un calendrier `quiet` ; pas de carnet : aucun.
+  Avec `school_holidays_quiet`, les vacances de `school_zone` aussi, lues dans la copie
+  `vacances-scolaires-<zone>.ics` écrite à côté par `GET /api/famille/vacances` (« enseignant »
+  écarté) ; copie absente : avertissement, et un jour ouvré reste inconnu. Carnet illisible :
+  avertissement, ce qui était lu reste compté.
+- **Calendriers en ligne** (`src/online.rs`) : `online = true` ; l'adresse secrète iCal est le
+  secret `url_<id>` de l'instance, donné par une personne de la maison dans Système › Calendrier
+  (`PUT /api/calendars/online`, `humain`, gardée à la maison ; 2048 caractères au plus ;
+  `webcal://` lu `https://`). Relue toutes les **10 minutes**, **2 minutes** après un échec ;
+  4 redirections au plus, jamais de `https` vers `http` ; la réponse doit être un `VCALENDAR` ;
+  écrite d'un coup (`.part` puis renommage) dans `file`. Adresse absente ou agenda injoignable :
+  avertissement du pilote, sans jamais l'adresse ; le fichier déjà reçu reste lu.
 - **Points** (lecture seule). Appareil `<instance>:days` (« Jours ») : `weekend`, `holiday`,
   `holiday_name` (traduit, vide sinon), `workday` (ni week-end ni férié), `quiet_day` (week-end,
   férié, ou un événement aujourd'hui dans un calendrier `quiet` ; `null` un jour ouvré tant
@@ -2258,11 +2301,20 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
   une répétition annuelle y revient), **200** au plus par calendrier (`more` au-delà), du premier
   au dernier jour inclus ; et les jours fériés de la même période. Un fichier absent ou trop gros
   est dit (`read: false`, `problem`), sans empêcher les autres.
+- **L'agenda** (`src/agenda.rs`) : pour `GET /api/agenda?from=AAAA-MM-JJ&days=n` (7 par défaut,
+  **62** au plus) et la page « Calendrier ». Les événements à l'heure, dans le fuseau de la
+  maison (`AAAA-MM-JJTHH:MM` ; à la journée `AAAA-MM-JJ`, fin exclue), **1500** au plus
+  (`more`). Répétitions suivies : `FREQ` `DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` avec `INTERVAL`,
+  `COUNT`, `UNTIL`, `BYDAY` (rangé ou non), `BYMONTHDAY`, `BYMONTH`, `WKST` ; `EXDATE` ; les
+  occurrences déplacées ou annulées par `RECURRENCE-ID` (même `UID`). Une autre règle
+  (`BYSETPOS`…) : l'événement compte une fois (`unrepeated`). 12 000 pas de répétition au plus.
 - **Tests** : `src/holidays.rs` (Pâques, jours de l'année, Alsace-Moselle), `src/ics.rs`
   (calendrier scolaire réel, heures et fuseaux, durées, répétition annuelle, règle non suivie,
   événement annulé, alarme imbriquée, ligne repliée, fichier quelconque), `src/lib.rs` (options,
   chemins hors du dossier `data`, genre du jour, jour calme), `src/upcoming.rs` (mois à venir,
-  événement commencé, répétition, borne de 200, fichier illisible, lecture dans `data`).
+  événement commencé, répétition, borne de 200, fichier illisible, lecture dans `data`),
+  `src/agenda.rs` (règles hebdomadaires et mensuelles, exceptions, occurrences déplacées,
+  fuseaux, bornes), `src/online.rs` (serveur local : réponse, redirection, refus, écriture).
 
 ## `engie` : compte ENGIE Belgique (`crates/moli-engie`)
 
@@ -2406,6 +2458,79 @@ Au démarrage, `[sun]` est vérifié : au moins une façade, des `id` simples et
   virtuelles, cluster et pannes non éprouvés. Pas encore : température, ordres. Détail : `integrations/proxmox/README.md`.
 - **Tests** : `src/model.rs` (fixtures de `integrations/proxmox/fixtures/`) ; `src/tests.rs` (faux Proxmox en TLS :
   publication, jeton dans l'en-tête seulement, certificat épinglé, invité arrêté qui devrait tourner, jeton refusé).
+## `tesla` : la voiture (`crates/moli-tesla`)
+
+- **Couvre** : la voiture Tesla de la maison, un appareil par véhicule du compte, par
+  l'API officielle (celle que l'appli officielle utilise) : batterie, autonomie, recharge,
+  puissance, prises, portes, mode vigie, températures. En **lecture seule** : les
+  voitures récentes refusent toute commande non signée (Vehicle Command Protocol —
+  essayé pour de vrai le 16 décembre 2026 sur une Model Y : verrou, vigie, charge
+  refusés) ; les commandes signées arriveront dans une version prochaine, et toute
+  écriture essuyée est refusée net.
+- **Protocole** : HTTPS Fleet API régionale — `fleet-api.prd.eu.vn.cloud.tesla.com`
+  (Europe, défaut), `fleet-api.prd.na.vn.cloud.tesla.com` (Amérique du Nord, Asie),
+  `api.tesla.cn` (Chine) —
+  `GET /api/1/vehicles`, `GET /api/1/vehicles/{id}/vehicle_data` — devant le point
+  de jeton `auth.tesla.com`
+  (`/oauth2/v3/token`, OAuth PKCE avec l'application personnelle de la maison ; l'échange
+  de code porte l'`audience` de la Fleet API régionale). Avant tout appel, l'application
+  doit être enregistrée dans la région (`POST /api/1/partner_accounts` avec un jeton
+  `client_credentials` : idempotent, le pilote le fait à chaque connexion). La lecture
+  complète (`vehicle_data`) n'est demandée que pendant la recharge effective
+  (`poll_charging_s`, 5 min) ; une voiture branchée sans charge est au repos
+  (`poll_idle_s`, 10 min) et endormie (`poll_asleep_s`, 1 h) : seules les sondes bon
+  marché `/vehicles` (état réveil/sommeil) continuent à ces périodes. Les défauts
+  sont dimensionnés pour tenir dans le crédit mensuel de 10 $ de la Fleet API à
+  usage personnel (≈ 80 requêtes de données/jour, bien en dessous du plafond
+  qui déclenche `EXCEEDED_LIMIT`). Un 408 par
+  véhicule ne casse pas la session : la voiture est marquée endormie, les autres sont
+  servies. Les hôtes `api_host`/`auth_host` sont une liste fermée (adresses officielles
+  Tesla), refusée au chargement : un fichier copié ne peut pas rediriger le secret du
+  client et le jeton de rafraîchissement vers un tiers. Si Tesla rate-limit (429), Moli respecte le
+  `Retry-After` demandé.
+- **Connexion** : une fois, depuis le tableau de bord, réservée au propriétaire
+  (routes `humain` : origine UI + rôle propriétaire + code frais dans la
+  demande) : le pilote affiche l'adresse de la page de connexion de Tesla ; on
+  s'y connecte, puis on colle l'adresse de la dernière page (elle porte le
+  `code=` et le `state` qui la lie à la page affichée — un code d'une page
+  ancienne est refusé). Les points `sign_in_url`/`sign_in`/`sign_out` sont
+  internes (ni lecture ni écriture par la maison ni les agents) : la valeur
+  collée est délivrée au pilote en commande masquée, jamais journalisée ni
+  proposée en approbation. La déconnexion (action « Déconnexion », code
+  requis) efface le jeton de rafraîchissement du coffre et ramène le pilote à
+  l'attente avec une page fraîche. Le jeton de
+  rafraîchissement reçu est à usage unique et tourne à chaque échange : le dernier vit au
+  coffre chiffré (`refresh_token`), jamais dans un fichier ; il expire après trois mois
+  (reconnecter le compte, pareille opération). Le client public partagé de Tesla
+  ayant été retiré (2026), une application personnelle (developer.tesla.com) est
+  obligatoire : permissions `openid`, `offline_access`, `user_data`,
+  `vehicle_device_data` ; secrets `client_id` et `client_secret`
+  (tous deux obligatoires : l'enregistrement de l'application dans la région utilise un
+  jeton `client_credentials`) au coffre chiffré, jamais dans un fichier.
+  Sans `client_id`, le pilote se gare avec l'invitation à les déposer ;
+  `redirect_uri` (option du pilote, obligatoire) doit être l'URI de redirection
+  enregistrée sur l'application ; `partner_domain` (option du pilote, défaut : l'hôte
+  de `redirect_uri`) doit être le domaine racine des origines autorisées de
+  l'application, où la clé publique EC P-256 (PEM) doit être hébergée de façon
+  permanente (`https://domaine/.well-known/appspecific/com.tesla.3p.public-key.pem`) ;
+  sans cette clé accessible, l'activation régionale échoue (424).
+- **Plafond de facturation** : l'API est facturée à l'usage (plafond par
+  défaut : 0 $). Quand le compte dépasse son contingent, Tesla le désactive :
+  chaque appel répond `403 account disabled: EXCEEDED_LIMIT`, jusqu'à ce que le
+  plafond soit relevé (developer.tesla.com) ou que le cycle de facturation
+  recommence. Moli le marque « plafond atteint » sur l'état du compte et
+  espace ses tentatives à 6 h ; le pilote reprend tout seul à la réactivation.
+- **Points** (normalisés en SI, tous en lecture seule) : `soc` (%), `range` (km),
+  `charging`, `charge_power` (W), `plugged_in`, `doors_locked` (sémantique verrou :
+  vrai = verrouillé — la garde retiendra les ordres d'ouverture quand les commandes
+  signées arriveront), `sentry`, `awake`,
+  `inside_temp` / `outside_temp` (°C). Unités à l'entrée : tous les `*_range` de l'API
+  (dont `battery_range`) sont **toujours en miles, quel que soit le réglage
+  GUI de la voiture** — le pilote les convertit systématiquement en km (pas de
+  lecture de `gui_range_units`) ; les températures suivent `gui_settings`
+  (°F→°C quand la voiture est réglée en impérial).
+- **Vie privée** : rien ne quitte la maison pour un tiers ; seul le compte Tesla de la
+  personne est interrogé, avec ses permissions.
 
 ## `profile` : profils déclaratifs (`crates/moli-profile`)
 
@@ -2493,6 +2618,7 @@ ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `
 | `tapo` | `moli-tapo` | HTTP 80 + KLAP v2 | oui : tout | pas encore (cible : Tapo L530) |
 | `lifx` | `moli-lifx` | UDP 56700 (protocole LAN), diffusion | oui : marche, luminosité, température, couleur (selon le modèle) | LIFX White et Mini W (micrologiciel 3.90) : lecture et ordres ; couleur et température non testées |
 | `govee` | `moli-govee` | UDP 4001/4002/4003 (API locale Govee), multidiffusion | oui : marche, luminosité, couleur, température | pas encore (aucune lumière Govee disponible) |
+| `wled` | `moli-wled` | API JSON de WLED, HTTP 80 | oui : marche, luminosité, couleur, effet | WLED 16.0.1 sur ESP8266 : lecture et ordres |
 | `shelly` | `moli-shelly` | WebSocket local 80 (JSON-RPC Gen2), notifications poussées, digest SHA-256 | oui : sorties (`on`) | Pro 4PM, Pro 3EM (une phase câblée) : lecture identique à HA au Wh près ; ordre sur une sortie : pas encore |
 | `igd` | `moli-igd` | UPnP IGD (SSDP + SOAP) | non | Livebox |
 | `freebox` | `moli-freebox` | API Freebox OS : HTTP 80 (`api_version`) puis HTTPS 443, autorités de Free | non | Freebox Server v7 (Delta) |
@@ -2511,6 +2637,7 @@ ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `
 | `proxmox` | `moli-proxmox` | HTTPS (8006), certificat épinglé, API REST, jeton `PVEAuditor` | non (lecture seule) | Proxmox VE 9.2, un nœud, LXC ; machines virtuelles et cluster pas encore |
 | `kasa` | `moli-kasa` | JSON sur TCP 9999, XOR, local | relais, voyant | HS110(EU) matériel 1.0 (lecture, relais, voyant) ; matériel 2 : pas encore |
 | `profile` | `moli-profile` | HTTP/HTTPS GET, Meross signé | oui si le profil déclare `[[write]]` (Daikin, relais des prises Meross) | Daikin BRP069 (lecture), Meross EM06, Open-Meteo, Tempo, iopool EcO ; prises Meross MSS110, MSS210, MSS310 et multiprises : **pas essayées** (voir [profils.md](profils.md#les-profils-du-catalogue)) |
+| `tesla` | `moli-tesla` | HTTPS, API officielle (OAuth PKCE) | non (lecture seule ; commandes signées à venir) | Model Y (lectures en direct depuis décembre 2026 ; commandes non signées refusées par la voiture) |
 | `helpers` | `moli-helpers` | aucun (valeurs gardées par Moli) | oui | sans objet |
 | `lumieres` (interne) | `moli-lights` | aucun (lit et commande d'autres appareils via le hub) | oui | ampoules Hue derrière un relais |
 

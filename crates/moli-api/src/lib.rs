@@ -27,6 +27,7 @@ mod changes;
 pub mod connector;
 mod connector_http;
 mod directory;
+mod family;
 mod guard;
 mod integrations;
 mod limit;
@@ -36,6 +37,7 @@ mod overkiz;
 mod pantry;
 mod people;
 mod people_api;
+mod photos;
 mod whereabouts;
 
 pub use whereabouts::INSTANCE as PEOPLE_INSTANCE;
@@ -43,7 +45,9 @@ pub mod airzone_setup;
 mod appli;
 mod bricks;
 pub mod device_setup;
+mod home_edit;
 pub mod home_layout;
+mod matter_admin;
 mod matter_pairing;
 mod outside;
 mod phones;
@@ -55,6 +59,7 @@ mod session;
 pub mod settings;
 mod sse;
 mod system;
+mod tesla_setup;
 mod vehicles;
 mod visibility;
 mod weather;
@@ -247,11 +252,31 @@ fn house_routes(humans: &Arc<session::Sessions>, options: &Options) -> Router<Hu
         .and_then(std::path::Path::parent)
         .map(|dir| dir.join("infra.json"));
     Router::new()
+        // Which of the house's cards the Accueil shows (home.json `home`).
+        .route(
+            "/api/home/cards/{name}",
+            human_only(post(home_edit::add).delete(home_edit::remove), humans),
+        )
         .merge(weather::routes(options.weather.clone()))
         .merge(pantry::routes(options.pantry.clone(), humans))
+        // The family's chores, routines, meals, countdowns and own events.
+        .merge(family::routes(
+            Arc::new(family::Family::open(
+                options
+                    .home_path
+                    .as_deref()
+                    .and_then(std::path::Path::parent),
+            )),
+            humans,
+        ))
         .route("/api/infra", get(rest::infra))
         .layer(Extension(rest::InfraFile(infra)))
         .route("/api/calendars", get(calendars::list))
+        .route(
+            "/api/calendars/online",
+            human_only(put(calendars::set_online), humans).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/agenda", get(calendars::agenda))
         .layer(Extension(calendars::Calendars(Arc::new(
             options.calendars.clone(),
         ))))
@@ -297,6 +322,13 @@ fn house_routes(humans: &Arc<session::Sessions>, options: &Options) -> Router<Hu
         .route(
             "/api/people/{id}",
             put(people_api::update).delete(people_api::remove),
+        )
+        .route(
+            "/api/people/{id}/photo",
+            get(photos::get)
+                .put(photos::put)
+                .delete(photos::delete)
+                .layer(DefaultBodyLimit::max(photos::MAX)),
         )
         .route("/api/people/{id}/invite", post(people_api::invite))
         .route("/api/people/{id}/password", put(people_api::password))
@@ -494,6 +526,33 @@ fn integration_routes(humans: &Arc<session::Sessions>, options: &Options) -> Rou
                 64 * 1024,
                 humans,
             ),
+        )
+        .route(
+            "/api/integrations/tesla/{instance}",
+            get(tesla_setup::status),
+        )
+        .route(
+            "/api/integrations/tesla/{instance}/sign-in",
+            // The pasted callback address can be long (percent-encoded URL,
+            // capped at the point's 4000-char text limit).
+            upload(post(tesla_setup::sign_in), 4096, humans),
+        )
+        .route(
+            "/api/integrations/tesla/{instance}/sign-out",
+            upload(post(tesla_setup::sign_out), 1024, humans),
+        )
+        .route("/api/integrations/matter/nodes", get(matter_admin::nodes))
+        .route(
+            "/api/integrations/matter/nodes/{node_id}/fabrics",
+            get(matter_admin::fabrics),
+        )
+        .route(
+            "/api/integrations/matter/nodes/{node_id}/forget",
+            upload(post(matter_admin::forget), 1024, humans),
+        )
+        .route(
+            "/api/integrations/matter/nodes/{node_id}/fabrics/{fabric_index}/remove",
+            upload(post(matter_admin::remove_fabric), 1024, humans),
         )
         .merge(overkiz::routes())
         .layer(Extension(Arc::new(matter_pairing::Pairings::default())))

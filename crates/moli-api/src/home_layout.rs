@@ -20,10 +20,16 @@ pub const MAX_ROWS: usize = 6;
 pub const MAX_ITEMS: usize = 4;
 pub const MAX_TEXT: usize = 40;
 
-/// The Accueil's cards, as `home` names them (`web/src/maison/lib/home-cards.js`).
+/// The Accueil's cards, as `home` names them: the `home` names of the
+/// dashboard's registry (`web/src/maison/lib/accueil-cards.js`), in its order.
 pub const HOME_CARDS: &[&str] = &[
-    "lights", "energy", "charts", "routines", "climate", "robot", "doorbell", "remote", "outdoor",
+    "warmth", "lights", "energy", "charts", "routines", "climate", "robot", "doorbell", "remote",
+    "outdoor",
 ];
+
+/// What a person's own Accueil (`people.<id>.page`) is made of: the kinds the
+/// dashboard draws (`PERSON_BLOCKS`, `web/src/maison/lib/person-home.js`).
+pub const PERSON_BLOCKS: &[&str] = &["buttons", "light", "lights", "climate", "warmth"];
 
 /// The icon names the dashboard draws (`web/src/maison/lib/icons.js`).
 fn icons() -> &'static HashSet<&'static str> {
@@ -101,7 +107,47 @@ pub fn warnings(layout: &Value) -> Vec<String> {
         Some(_) => out.push("home.json `home`: a list of card names is expected, ignored".into()),
     }
     card_warnings(layout.get("cards"), &mut out);
+    people_warnings(layout.get("people"), &mut out);
     out
+}
+
+fn people_warnings(people: Option<&Value>, out: &mut Vec<String>) {
+    let people = match people {
+        None => return,
+        Some(Value::Object(people)) => people,
+        Some(_) => {
+            out.push("home.json `people`: an object by person id is expected, ignored".into());
+            return;
+        }
+    };
+    for (id, person) in people {
+        let Some(page) = person.get("page").and_then(Value::as_array) else {
+            out.push(format!(
+                "home.json `people.{id}`: no `page` (a list of blocks), ignored"
+            ));
+            continue;
+        };
+        for (n, block) in page.iter().enumerate() {
+            let kind = block.get("kind").and_then(Value::as_str).unwrap_or("");
+            if !PERSON_BLOCKS.contains(&kind) {
+                out.push(format!(
+                    "home.json `people.{id}.page` [{n}]: unknown kind « {kind} », ignored (known: {})",
+                    PERSON_BLOCKS.join(", ")
+                ));
+            }
+        }
+    }
+}
+
+/// `home.json`'s `people` as this caller receives them: a guest reads its own
+/// page only, never what the others' are made of.
+pub(crate) fn people(layout: &mut Map<String, Value>, guest: Option<&str>) {
+    let Some(id) = guest else { return };
+    if let Some(Value::Object(people)) = layout.get_mut("people") {
+        people.retain(|who, _| who == id);
+    } else {
+        layout.remove("people");
+    }
 }
 
 fn card_warnings(cards: Option<&Value>, out: &mut Vec<String>) {
@@ -375,6 +421,56 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_names_follow_the_registry_of_the_dashboard() {
+        let js = include_str!("../../../web/src/maison/lib/accueil-cards.js");
+        let mut names: Vec<&str> = Vec::new();
+        for line in js.lines().filter(|l| l.starts_with("registerCard(")) {
+            if let Some(rest) = line.split("home: '").nth(1) {
+                let name = rest.split('\'').next().unwrap_or_default();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        assert_eq!(names, HOME_CARDS, "accueil-cards.js and HOME_CARDS");
+    }
+
+    #[test]
+    fn the_person_blocks_follow_the_dashboard() {
+        let js = include_str!("../../../web/src/maison/lib/person-home.js");
+        let line = js
+            .lines()
+            .find(|l| l.starts_with("export const PERSON_BLOCKS"))
+            .unwrap();
+        let names: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(names, PERSON_BLOCKS, "person-home.js and PERSON_BLOCKS");
+    }
+
+    #[test]
+    fn a_person_page_is_checked() {
+        let page = json!([{ "kind": "buttons", "items": [] }, { "kind": "lihgt" }]);
+        let said = warnings(&json!({ "people": { "alex": { "page": page }, "sam": {} } }));
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("people.alex") && said[0].contains("« lihgt »"));
+        assert!(said[1].contains("people.sam"));
+        assert_eq!(warnings(&json!({ "people": ["alex"] })).len(), 1);
+    }
+
+    #[test]
+    fn a_guest_reads_its_own_page_only() {
+        let layout = json!({ "people": { "alex": { "page": [] }, "sam": { "page": [] } } });
+        let mut seen = layout.as_object().unwrap().clone();
+        people(&mut seen, Some("sam"));
+        assert_eq!(seen["people"], json!({ "sam": { "page": [] } }));
+        let mut seen = layout.as_object().unwrap().clone();
+        people(&mut seen, None);
+        assert_eq!(seen["people"].as_object().unwrap().len(), 2);
+        let mut odd = json!({ "people": "alex" }).as_object().unwrap().clone();
+        people(&mut odd, Some("sam"));
+        assert!(!odd.contains_key("people"));
+    }
+
+    #[test]
     fn without_a_list_nothing_is_said() {
         assert!(warnings(&json!({ "favorites": {} })).is_empty());
         assert!(warnings(&json!({ "home": ["lights", "energy", "outdoor"] })).is_empty());
@@ -564,19 +660,5 @@ mod tests {
             assert!(icons().contains(name), "{name}");
         }
         assert!(icons().len() > 100);
-    }
-
-    #[test]
-    fn the_dashboard_knows_the_same_cards() {
-        let js = include_str!("../../../web/src/maison/lib/home-cards.js");
-        let start = js.find("export const HOME_CARDS").unwrap();
-        let line = &js[start..start + js[start..].find("];").unwrap()];
-        for name in HOME_CARDS {
-            assert!(
-                line.contains(&format!("'{name}'")),
-                "{name} in home-cards.js"
-            );
-        }
-        assert_eq!(line.matches('\'').count(), HOME_CARDS.len() * 2);
     }
 }

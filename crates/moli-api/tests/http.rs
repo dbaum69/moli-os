@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use moli_core::{Access, Device, InstanceId, Kind, PointSpec, Semantic, Value};
+use moli_core::{Access, Device, DeviceId, InstanceId, Kind, PointId, PointSpec, Semantic, Value};
 use moli_runtime::{BoxFuture, Driver, DriverCtx, Hub, HubOptions, spawn_driver};
 use serde_json::{Value as Json, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,6 +51,73 @@ impl Driver for Lamp {
     }
 }
 
+/// A stand-in Tesla driver: it publishes the account device with its internal
+/// credential points (text, config, neither readable nor writable) and
+/// answers the redacted sign-in / sign-out commands, without touching Tesla.
+struct TeslaFake;
+
+impl Driver for TeslaFake {
+    fn kind(&self) -> &'static str {
+        "tesla"
+    }
+
+    fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let id = ctx.device_id("account");
+            ctx.upsert_device(Device {
+                id: id.clone(),
+                instance: ctx.instance().clone(),
+                native_name: "account".into(),
+                manufacturer: Some("Tesla".into()),
+                model: None,
+                description: None,
+                native_room: None,
+                members: Vec::new(),
+                points: vec![
+                    PointSpec {
+                        key: "status".into(),
+                        label: "Status".into(),
+                        kind: Kind::Text,
+                        access: Access {
+                            read: true,
+                            write: false,
+                        },
+                        unit: None,
+                        semantic: Semantic::Config,
+                    },
+                    internal_point("sign_in_url"),
+                    internal_point("sign_in"),
+                    internal_point("sign_out"),
+                ],
+            });
+            ctx.set_availability(&id, true);
+            ctx.set_state(&id, "status", Value::Text("sign_in".into()));
+            ctx.ready();
+            while let Some(cmd) = ctx.next_command().await {
+                ctx.set_state(&cmd.device.id, &cmd.key, cmd.value.clone());
+                cmd.reply(Ok(()));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The internal credential-point shape the redacted path accepts: text,
+/// config, neither readable nor writable through the normal surfaces.
+fn internal_point(key: &str) -> PointSpec {
+    PointSpec {
+        key: key.into(),
+        label: key.into(),
+        kind: Kind::Text,
+        access: Access {
+            read: false,
+            write: false,
+        },
+        unit: None,
+        semantic: Semantic::Config,
+    }
+}
+
 async fn server() -> (String, Hub) {
     let hub = lamp_hub().await;
     let addr = serve(&hub, &moli_api::Options::default()).await;
@@ -69,6 +136,28 @@ async fn lamp_hub() -> Hub {
     for _ in 0..200 {
         if hub.stats().drivers_running == 1 {
             break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hub
+}
+
+/// The lamp hub plus a fake tesla-kind driver (instance `t1`) publishing the
+/// account device: the redacted sign-in / sign-out commands have a live
+/// target, so the tests can prove the value reaches the driver while the
+/// journal stays null.
+async fn tesla_hub() -> Hub {
+    let hub = lamp_hub().await;
+    spawn_driver(
+        &hub,
+        InstanceId::from("t1"),
+        Arc::new(TeslaFake),
+        CancellationToken::new(),
+    );
+    let status = PointId::new(&DeviceId::new(&InstanceId::from("t1"), "account"), "status");
+    for _ in 0..400 {
+        if hub.state(&status).is_some() {
+            return hub;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -3809,6 +3898,7 @@ async fn only_a_person_adds_a_device_never_an_agent_nor_the_tablet_without_its_c
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn the_household_reads_the_calendars_ahead_and_a_guest_does_not() {
     let data =
         std::env::temp_dir().join(format!("moli-http-calendar-files-{}", std::process::id()));
@@ -3823,13 +3913,20 @@ async fn the_household_reads_the_calendars_ahead_and_a_guest_does_not() {
     let declared = |id: &str, quiet: bool| moli_calendar::CalendarConfig {
         id: id.into(),
         name: id.into(),
-        file: format!("calendars/{id}.ics"),
+        file: Some(format!("calendars/{id}.ics")),
         quiet,
+        online: false,
+        color: None,
+        person: None,
     };
+    let mut online = declared("famille", false);
+    online.online = true;
+    online.file = None;
     let config = moli_calendar::Config {
         timezone: "Europe/Paris".into(),
         alsace_moselle: false,
-        calendars: vec![declared("conges", false), declared("absent", true)],
+        calendars: vec![declared("conges", false), declared("absent", true), online],
+        school_holidays_quiet: false,
     };
     let calendar = Arc::new(moli_calendar::Calendar::new(config, &data).unwrap());
     let house = guest_house("calendars", |options| {
@@ -3842,7 +3939,7 @@ async fn the_household_reads_the_calendars_ahead_and_a_guest_does_not() {
     let ahead: Json = serde_json::from_str(&body).unwrap();
     assert!(ahead["today"].is_string() && ahead["until"].is_string());
     let calendars = ahead["calendars"].as_array().unwrap();
-    assert_eq!(calendars.len(), 2);
+    assert_eq!(calendars.len(), 3);
     assert_eq!(calendars[0]["instance"], "calendrier");
     assert_eq!(calendars[0]["id"], "conges");
     assert_eq!(calendars[0]["read"], true);
@@ -3856,6 +3953,86 @@ async fn the_household_reads_the_calendars_ahead_and_a_guest_does_not() {
 
     let (status, _) = request_with(&house.addr, "GET", "/api/calendars", None, &house.guest).await;
     assert_eq!(status, 403, "a guest does not read the house's calendars");
+
+    // The calendar page: the days asked for, at their hours.
+    let (status, body) = request(
+        &house.addr,
+        "GET",
+        "/api/agenda?from=2099-03-01&days=7",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let agenda: Json = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (agenda["from"].as_str(), agenda["to"].as_str()),
+        (Some("2099-03-01"), Some("2099-03-08"))
+    );
+    let events = agenda["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{body}");
+    assert_eq!(events[0]["name"], "Congés");
+    assert_eq!(events[0]["calendar"], "conges");
+    assert_eq!(events[0]["all_day"], true);
+    assert_eq!(
+        (events[0]["start"].as_str(), events[0]["end"].as_str()),
+        (Some("2099-03-02"), Some("2099-03-07"))
+    );
+    assert_eq!(
+        agenda["calendars"][2]["address"], false,
+        "no address given yet"
+    );
+    let (status, _) = request(&house.addr, "GET", "/api/agenda?from=demain", None).await;
+    assert_eq!(status, 400);
+    let (status, _) = request_with(&house.addr, "GET", "/api/agenda", None, &house.guest).await;
+    assert_eq!(status, 403, "a guest does not read the agenda");
+
+    // Its address: only a person gives it, only for an online calendar, and it is never sent back.
+    let address = json!({ "instance": "calendrier", "id": "famille", "url": "webcal://calendar.example.org/private-1234/basic.ics" });
+    let (status, _) = request(&house.addr, "PUT", "/api/calendars/online", Some(&address)).await;
+    assert_eq!(status, 403, "an agent does not give an address");
+    let human = format!(
+        "{}x-moli-origin: ui
+",
+        pin_session(&house.addr, "482915").await
+    );
+    let (status, body) = request_with(
+        &house.addr,
+        "PUT",
+        "/api/calendars/online",
+        Some(&address),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let wrong = json!({ "instance": "calendrier", "id": "conges", "url": "https://calendar.example.org/a.ics" });
+    let (status, _) = request_with(
+        &house.addr,
+        "PUT",
+        "/api/calendars/online",
+        Some(&wrong),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 404, "a calendar read from a file has no address");
+    let bad =
+        json!({ "instance": "calendrier", "id": "famille", "url": "calendrier de la famille" });
+    let (status, _) = request_with(
+        &house.addr,
+        "PUT",
+        "/api/calendars/online",
+        Some(&bad),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 422);
+    let (status, body) = request(&house.addr, "GET", "/api/agenda?from=2099-03-01", None).await;
+    assert_eq!(status, 200);
+    assert!(
+        !body.contains("private-1234"),
+        "the address is never sent back"
+    );
+    let agenda: Json = serde_json::from_str(&body).unwrap();
+    assert_eq!(agenda["calendars"][2]["address"], true);
     let _ = std::fs::remove_dir_all(&data);
 }
 
@@ -3930,6 +4107,254 @@ async fn a_brick_is_switched_by_a_person_for_the_whole_house() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+#[allow(clippy::too_many_lines)] // one block per gate, PIN and redaction assertion
+#[tokio::test]
+async fn tesla_setup_requires_owner_and_a_fresh_code_in_the_request_not_only_a_session() {
+    let hub = tesla_hub().await;
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            ui_pin: Some(moli_api::UiPin::new("482915")),
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let base = "/api/integrations/tesla/t1";
+
+    // No session: the gate refuses even a declared UI origin, on all three
+    // routes.
+    assert_eq!(
+        request_with(&addr, "GET", base, None, "x-moli-origin: ui\r\n")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        request_with(
+            &addr,
+            "POST",
+            &format!("{base}/sign-in"),
+            Some(&json!({"code":"abc","pin":"482915"})),
+            "x-moli-origin: ui\r\n"
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        request_with(
+            &addr,
+            "POST",
+            &format!("{base}/sign-out"),
+            Some(&json!({"pin":"482915"})),
+            "x-moli-origin: ui\r\n"
+        )
+        .await
+        .0,
+        403
+    );
+
+    let session = pin_session(&addr, "482915").await;
+    let human = format!("{session}x-moli-origin: ui\r\n");
+
+    // Owner session, read-only: the tesla driver is running, so the status
+    // route answers 200 with the account's status point (waiting for a
+    // sign-in) and the (empty) sign-in URL.
+    let (status, body) = request_with(&addr, "GET", base, None, &human).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["status"],
+        "sign_in"
+    );
+
+    // A non-tesla instance (the lamp driver's): the status route has no
+    // account device to read, and the two write routes must refuse at the
+    // kind gate — before any PIN budget is spent — because the redacted
+    // command may only ever reach a tesla-kind driver.
+    let (status, body) =
+        request_with(&addr, "GET", "/api/integrations/tesla/fake", None, &human).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "driver_not_running"
+    );
+    for (path, payload) in [
+        (
+            "/api/integrations/tesla/fake/sign-in",
+            json!({"code":"abc","pin":"482915"}),
+        ),
+        (
+            "/api/integrations/tesla/fake/sign-out",
+            json!({"pin":"482915"}),
+        ),
+    ] {
+        let (status, body) = request_with(&addr, "POST", path, Some(&payload), &human).await;
+        assert_eq!(status, 503, "{path}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Json>(&body).unwrap()["error"],
+            "driver_not_running",
+            "{path}: the kind gate must fire before any PIN budget is spent"
+        );
+    }
+
+    // Write without a fresh PIN in the body: refused before touching the
+    // driver.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code":"abc"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "pin_required"
+    );
+
+    // Wrong PIN: 401.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code":"abc","pin":"000000"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "invalid_pin"
+    );
+
+    // Empty code: 422.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code":"   ","pin":"482915"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+
+    // Owner + fresh PIN: the pasted address reaches the driver redacted —
+    // the 200 proves the command completed on the live driver, the driver
+    // echo proves the real value arrived, and the journal entry must carry
+    // a null value, never the pasted code.
+    let pasted = "https://auth.tesla.com/authorize?code=SECRET-PASTED-CODE&state=xyz";
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-in"),
+        Some(&json!({"code": pasted, "pin": "482915"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("SECRET-PASTED-CODE"),
+        "the pasted code must never leak in the response: {body}"
+    );
+    // The driver really received the address: the fake driver echoes the
+    // command value into the state of the `sign_in` point.
+    let account = DeviceId::new(&InstanceId::from("t1"), "account");
+    let sign_in_point = PointId::new(&account, "sign_in");
+    assert_eq!(
+        hub.state(&sign_in_point).unwrap().value,
+        Value::Text(pasted.into())
+    );
+    let entry = serde_json::to_value(&hub.journal(1)[0]).unwrap();
+    assert_eq!(entry["action"]["kind"], "command");
+    assert_eq!(entry["action"]["value"], Json::Null);
+    assert_eq!(entry["origin"], "ui");
+    assert!(
+        !entry.to_string().contains("SECRET-PASTED-CODE"),
+        "the pasted code must never leak in the journal: {entry}"
+    );
+
+    // Sign-out: same PIN gate, same redaction.
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-out"),
+        Some(&json!({})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["error"],
+        "pin_required"
+    );
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-out"),
+        Some(&json!({"pin":"000000"})),
+        &human,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = request_with(
+        &addr,
+        "POST",
+        &format!("{base}/sign-out"),
+        Some(&json!({"pin":"482915"})),
+        &human,
+    )
+    .await;
+    // The driver accepts the sign-out: the command reaches the driver and
+    // the journal entry for it stays null.
+    assert_eq!(status, 200, "{body}");
+    let entry = serde_json::to_value(&hub.journal(1)[0]).unwrap();
+    assert_eq!(entry["action"]["kind"], "command");
+    assert_eq!(entry["action"]["value"], Json::Null);
+    assert_eq!(entry["origin"], "ui");
+}
+
+#[tokio::test]
+async fn tesla_setup_denies_non_owners_even_with_the_code() {
+    let hub = lamp_hub().await;
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            ui_pin: Some(moli_api::UiPin::new("482915")),
+            access: Some(
+                serde_json::from_value(
+                    json!({"team":"example","aud":"test-audience","owners":["owner@example.org"]}),
+                )
+                .unwrap(),
+            ),
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let human = format!(
+        "{}x-moli-origin: ui\r\n",
+        pin_session(&addr, "482915").await
+    );
+    let base = "/api/integrations/tesla/t1";
+    let sign_in = format!("{base}/sign-in");
+    let sign_out = format!("{base}/sign-out");
+    for (method, path, body) in [
+        ("GET", base, None),
+        (
+            "POST",
+            sign_in.as_str(),
+            Some(json!({"code":"abc","pin":"482915"})),
+        ),
+        ("POST", sign_out.as_str(), Some(json!({"pin":"482915"}))),
+    ] {
+        let (status, resp) = request_with(&addr, method, path, body.as_ref(), &human).await;
+        assert_eq!(status, 403, "{method} {path}: {resp}");
+        assert_eq!(
+            serde_json::from_str::<Json>(&resp).unwrap()["error"],
+            "owner_required"
+        );
+    }
+}
 /// A lamp (on/off only) and a dimmer, the dimmer's room protected: the
 /// address and the hub.
 async fn house_with_a_protected_room() -> (String, Hub) {
@@ -4230,4 +4655,87 @@ name = \"Essai\"
     .await;
     assert!(!error, "{answer}");
     assert_eq!(answer["ok"], json!(false), "{answer}");
+}
+
+/// #343: a person puts one of the house's cards on the Accueil, or takes a
+/// card off; only `home` changes in the file written by hand; journaled.
+/// Without the code, nothing changes.
+#[tokio::test]
+async fn a_person_chooses_the_cards_of_the_accueil() {
+    let dir = std::env::temp_dir().join(format!("moli-http-home-cards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("home.json");
+    let written = "{\n  \"cards\": [{ \"id\": \"entrees\", \"title\": \"Entrées\", \"rows\": [] }],\n  \"outdoor\": \"z2m:x\"\n}\n";
+    std::fs::write(&file, written).unwrap();
+    let hub = Hub::new(HubOptions::default()).unwrap();
+    let options = moli_api::Options {
+        ui_pin: Some(moli_api::UiPin::new("482915")),
+        home_path: Some(file.clone()),
+        ..moli_api::Options::default()
+    };
+    let addr = serve(&hub, &options).await;
+    let pin = pin_session(&addr, "482915").await;
+
+    let (status, _) = request_with(&addr, "DELETE", "/api/home/cards/lights", None, "").await;
+    assert_eq!(status, 403, "a person with the code only");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+
+    // No list yet: taking the lights off writes the Accueil as it was, less them.
+    let (status, body) = request_with(&addr, "DELETE", "/api/home/cards/lights", None, &pin).await;
+    assert_eq!(status, 200, "{body}");
+    let after = serde_json::from_str::<Json>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        after["home"],
+        serde_json::json!([
+            "custom:entrees",
+            "warmth",
+            "energy",
+            "charts",
+            "routines",
+            "climate",
+            "robot",
+            "doorbell",
+            "remote",
+            "outdoor"
+        ])
+    );
+    assert_eq!(after["outdoor"], "z2m:x", "the rest of the file stays");
+    assert_eq!(after["cards"][0]["title"], "Entrées");
+    let (status, _) = request_with(
+        &addr,
+        "DELETE",
+        "/api/home/cards/custom:entrees",
+        None,
+        &pin,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, body) =
+        request_with(&addr, "POST", "/api/home/cards/custom:entrees", None, &pin).await;
+    assert_eq!(status, 200, "{body}");
+    let home =
+        serde_json::from_str::<Json>(&std::fs::read_to_string(&file).unwrap()).unwrap()["home"]
+            .clone();
+    assert_eq!(
+        home.as_array().unwrap().last().unwrap(),
+        "custom:entrees",
+        "back, at the end"
+    );
+    for unknown in ["custom:garage", "nimporte"] {
+        let (status, _) = request_with(
+            &addr,
+            "POST",
+            &format!("/api/home/cards/{unknown}"),
+            None,
+            &pin,
+        )
+        .await;
+        assert_eq!(status, 422, "{unknown}");
+    }
+    assert!(
+        hub.journal(10).iter().any(|e| matches!(&e.action,
+            moli_core::Action::Setting { name, .. } if name == "home.home")),
+        "journaled"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

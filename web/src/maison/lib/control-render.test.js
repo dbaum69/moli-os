@@ -31,6 +31,7 @@ before(async () => {
   components.Pieces = (await vite.ssrLoadModule('/src/maison/pages/Pieces.svelte')).default;
   components.Salon = (await vite.ssrLoadModule('/src/maison/pages/Salon.svelte')).default;
   components.Accueil = (await vite.ssrLoadModule('/src/maison/pages/Accueil.svelte')).default;
+  components.MoliCards = (await vite.ssrLoadModule('/src/maison/moli/MoliCards.svelte')).default;
   components.SecurityPanel = (await vite.ssrLoadModule('/src/maison/ui/SecurityPanel.svelte')).default;
   components.Dehors = (await vite.ssrLoadModule('/src/maison/pages/Dehors.svelte')).default;
   components.Chauffage = (await vite.ssrLoadModule('/src/maison/pages/Chauffage.svelte')).default;
@@ -755,6 +756,13 @@ test('a Zigbee valve is a climate shown with its measured temperature, setpoint 
   assert.doesNotMatch(html, /class="dial/);
 });
 
+test('a valve card says the name the house gives it, else the device\'s own', () => {
+  const card = (props) => show('ValveCard', valvePoints(), valveValues, {}, props);
+  assert.match(card({ name: 'Bureau' }), /<b class="name[^>]*>Bureau<\/b>/);
+  assert.doesNotMatch(card({ name: 'Bureau' }), /Fixture/);
+  assert.match(card({ name: undefined }), /<b class="name[^>]*>Fixture<\/b>/);
+});
+
 test('a room thermostat says when a valve was turned by hand, and offers to resume the schedule', () => {
   const points = [...valvePoints(), point('valve_override', enumeration('none', 'manual', 'airing')), point('valve_override_until', { type: 'text' }, false)];
   const at = (state) => show('ValveCard', points, { ...valveValues, ...state });
@@ -1164,6 +1172,24 @@ test('a filter saved as « climat » before #171 keeps its shutters, a new one d
   } finally { delete globalThis.localStorage; }
 });
 
+test('a Zigbee air-conditioner remote stays a climate card and reads its own points', () => {
+  const points = [
+    point('occupied_heating_setpoint', number(7, 30, 0.5)),
+    point('occupied_cooling_setpoint', number(7, 30, 0.5)),
+    point('system_mode', enumeration('off', 'cool', 'heat', 'auto')),
+    point('local_temperature', number(-20, 60, 0.1), false),
+  ];
+  const html = show('ClimateCard', points, { occupied_heating_setpoint: 19, occupied_cooling_setpoint: 24, system_mode: 'cool', local_temperature: 22 });
+  assert.equal(home.deviceKind(hub.devices['fixture:device']), 'climate');
+  assert.match(html, /role="slider"/);
+  assert.match(html, /aria-pressed="true"/);
+  assert.match(html, /24/);
+  // No `on` point: it runs while its mode is not `off`.
+  assert.match(html, /class="clim[^"]*\bon\b/);
+  const off = show('ClimateCard', points, { occupied_heating_setpoint: 19, occupied_cooling_setpoint: 24, system_mode: 'off', local_temperature: 22 });
+  assert.doesNotMatch(off, /class="clim[^"]*\bon\b/);
+});
+
 test('dual setpoints classify without a brand and render independent numeric contracts', () => {
   const points = [
     { ...point('heat_setpoint', number(5, 25, 0.5)), unit: '°C' },
@@ -1442,13 +1468,42 @@ test('the house’s own card gathers the entrance: impulses with their door, the
   assert.match(html, /Portail voiture/);
   assert.match(html, /8,5 °C/);
   assert.match(html, /Atelier<\/b><small[^>]*>Indisponible<\/small>/, 'a lost device: unavailable, the page holds');
-  // Listed in `home`: in the grid, where the list puts it.
+  // Listed in `home`: a block of the page, where the list puts it.
   home.home.config = { ...home.home.config, home: ['custom:entrees-sorties'] };
   html = render(components.Accueil, { props: {} }).body;
-  assert.match(html, /class="custom-slot/);
+  assert.match(html, /<section class="card custom/);
   // Not listed: gone.
   home.home.config = { ...home.home.config, home: ['routines'] };
   assert.doesNotMatch(render(components.Accueil, { props: {} }).body, /Entrées\/Sorties/);
+});
+
+test('Moli shows one of the house’s own cards, never one it does not have', () => {
+  hub.devices = {
+    'z2m:portail': {
+      id: 'z2m:portail', native_name: 'Portail', label: {}, online: true, members: [],
+      points: [point('state_l1', enumeration('cycle'), true, 'control')], state: {},
+    },
+  };
+  home.home.config = {
+    cards: [{ id: 'entrees-sorties', title: 'Entrées/Sorties', icon: 'gate', rows: [[{ point: 'z2m:portail/state_l1', name: 'Portail piéton' }]] }],
+  };
+  const cards = [{ kind: 'custom', id: 'entrees-sorties' }, { kind: 'custom', id: 'disparue' }];
+  const html = render(components.MoliCards, { props: { cards, compact: true } }).body;
+  assert.match(html, /Entrées\/Sorties/);
+  assert.match(html, /Portail piéton/);
+  assert.equal(html.match(/class="slot/g)?.length, 2, 'two slots, the unknown one empty');
+  assert.doesNotMatch(html, /Ajouter à l’accueil|Retirer de l’accueil|class="place/, 'no button without a person');
+  hub.session = { human: true };
+  try {
+    // No `home` list: the card is on the Accueil already.
+    let page = render(components.MoliCards, { props: { cards: [cards[0]], compact: true } }).body;
+    assert.match(page, /class="place[^"]*"[^>]*>.*?Retirer de l/s);
+    home.home.config = { ...home.home.config, home: ['energy'] };
+    page = render(components.MoliCards, { props: { cards: [cards[0]], compact: true } }).body;
+    assert.match(page, /class="place[^"]*"[^>]*>.*?Ajouter à l/s);
+  } finally {
+    hub.session = null;
+  }
 });
 
 test('home.json `home` chooses the Accueil’s cards and their order', () => {
@@ -1463,7 +1518,7 @@ test('home.json `home` chooses the Accueil’s cards and their order', () => {
   html = render(components.Accueil, { props: {} }).body;
   assert.doesNotMatch(html, /class="card lights/, 'not listed: gone');
   assert.ok(html.indexOf('card outside') < html.indexOf('card remote'), 'in the list order');
-  assert.match(html, /class="side/, 'the routines keep their column');
+  assert.match(html, /class="customise/, 'each screen may still reorder its own page');
   assert.match(html, /class="notices/, 'the alerts stay, out of the list');
   home.home.present = present;
 });

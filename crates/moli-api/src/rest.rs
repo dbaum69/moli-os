@@ -406,6 +406,8 @@ pub(crate) async fn session(
         // The house's language, and those it could speak.
         "language": moli_i18n::language(),
         "languages": moli_i18n::languages(),
+        // The name the house gave its assistant (« Moli » by default).
+        "assistant": moli_i18n::assistant(),
         // May change the code: an owner, or anyone with the current code in
         // a house without owners.
         "can_change": owner || (!humans.has_owners() && humans.pin_configured()),
@@ -779,6 +781,7 @@ pub(crate) async fn home(
     };
     // The house's own cards: bounded, and only what this caller sees.
     crate::home_layout::cards(&mut layout, &devices, guest.is_some());
+    crate::home_layout::people(&mut layout, guest.map(|g| g.id.as_str()));
     let rooms: Vec<&str> = devices
         .iter()
         .filter_map(|d| d.label.room.as_deref().or(d.device.native_room.as_deref()))

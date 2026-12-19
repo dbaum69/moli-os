@@ -482,6 +482,11 @@ fn speak_and_tell_the_time(config: &Config) {
     if !moli_i18n::set_language(&language) {
         tracing::warn!(%language, "unknown language: Moli speaks {}", moli_i18n::FALLBACK);
     }
+    // The assistant's name, in every word that speaks of it (a wrong one is
+    // refused when the assistant starts, and by `check-config`).
+    if let Some(name) = config.assistant.as_ref().and_then(|a| a.called().ok()) {
+        moli_i18n::set_assistant(&name);
+    }
     tracing::info!(timezone = %config.zone.name, from = %config.zone.origin(), "the house's time zone");
     for warning in config.zone.warnings().into_iter().chain(config.warnings()) {
         tracing::warn!("{warning}");
@@ -1619,8 +1624,11 @@ const KINDS: &[&str] = &[
     "tapo",
     "lifx",
     "govee",
+    "wled",
     "matter",
     "voltalis",
+    "ecojoko",
+    "zendure",
     "shelly",
     "airzone",
     "izypower",
@@ -1642,6 +1650,7 @@ const KINDS: &[&str] = &[
     "cast",
     "reolink",
     "tuya",
+    "tesla",
     "helpers",
     "alarm",
     "presence",
@@ -1928,8 +1937,18 @@ fn build_driver(
         )?),
         #[cfg(feature = "govee")]
         "govee" => configured_driver(config, moli_govee::Govee::new)?,
+        #[cfg(feature = "wled")]
+        "wled" => configured_driver(config, moli_wled::Wled::new)?,
         #[cfg(feature = "voltalis")]
         "voltalis" => Arc::new(moli_voltalis::Voltalis::new(
+            config.options.clone().try_into().with_context(context)?,
+        )),
+        #[cfg(feature = "ecojoko")]
+        "ecojoko" => Arc::new(moli_ecojoko::Ecojoko::new(
+            config.options.clone().try_into().with_context(context)?,
+        )),
+        #[cfg(feature = "zendure")]
+        "zendure" => Arc::new(moli_zendure::Zendure::new(
             config.options.clone().try_into().with_context(context)?,
         )),
         #[cfg(feature = "shelly")]
@@ -2049,6 +2068,8 @@ fn build_driver(
         )?),
         #[cfg(feature = "engie")]
         "engie" => configured_driver(config, moli_engie::Engie::new)?,
+        #[cfg(feature = "tesla")]
+        "tesla" => configured_driver(config, moli_tesla::Tesla::new)?,
         "helpers" => configured_driver(config, moli_helpers::Helpers::new)?,
         #[cfg(feature = "alarm")]
         "alarm" => configured_driver(config, moli_alarm::AlarmDriver::new)?,

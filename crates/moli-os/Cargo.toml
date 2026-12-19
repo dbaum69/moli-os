@@ -11,7 +11,9 @@ moli-matter = { workspace = true, optional = true }
 moli-core.workspace = true
 moli-i18n.workspace = true
 moli-runtime.workspace = true
+moli-ecojoko = { workspace = true, optional = true }
 moli-voltalis = { workspace = true, optional = true }
+moli-zendure = { workspace = true, optional = true }
 moli-z2m = { workspace = true, optional = true }
 moli-zigbee.workspace = true
 moli-zwave = { workspace = true, optional = true }
@@ -40,6 +42,7 @@ moli-airzone.workspace = true
 moli-bambu = { workspace = true, optional = true }
 moli-esphome = { workspace = true, optional = true }
 moli-alexa = { workspace = true, optional = true }
+moli-tesla = { workspace = true, optional = true }
 moli-moonraker = { workspace = true, optional = true }
 moli-frigate = { workspace = true, optional = true }
 moli-victron = { workspace = true, optional = true }
@@ -54,6 +57,7 @@ moli-engie = { workspace = true, optional = true }
 moli-tapo = { workspace = true, optional = true }
 moli-lifx = { workspace = true, optional = true }
 moli-govee = { workspace = true, optional = true }
+moli-wled = { workspace = true, optional = true }
 moli-shelly = { workspace = true, optional = true }
 moli-izypower = { workspace = true, optional = true }
 moli-solarman = { workspace = true, optional = true }
@@ -108,6 +112,7 @@ toutes-les-briques = [
     "bambu",
     "cast",
     "dirigera",
+    "ecojoko",
     "enedis",
     "engie",
     "esphome",
@@ -142,9 +147,12 @@ toutes-les-briques = [
     "synology",
     "tapo",
     "telegram",
+    "tesla",
     "vicare",
     "victron",
     "voltalis",
+    "wled",
+    "zendure",
     "z2m",
     "zwave",
 ]
@@ -190,9 +198,13 @@ sonos = ["dep:moli-sonos"]
 synology = ["dep:moli-synology"]
 tapo = ["dep:moli-tapo"]
 telegram = ["dep:moli-telegram"]
+tesla = ["dep:moli-tesla"]
 vicare = ["dep:moli-vicare"]
 victron = ["dep:moli-victron"]
 voltalis = ["dep:moli-voltalis"]
+wled = ["dep:moli-wled"]
+ecojoko = ["dep:moli-ecojoko"]
+zendure = ["dep:moli-zendure"]
 z2m = ["dep:moli-z2m"]
 zwave = ["dep:moli-zwave"]
 
